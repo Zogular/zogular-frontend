@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { prepareApplication, dispose, vacancy } from "./helpers/access-fixture-launcher.cjs";
 import { expect, test, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { confirmContactPolicy, type ContactPolicy } from "../src/services/admin/access";
 
 const host = "127.0.0.1";
 const appPort = 3244;
@@ -28,12 +29,17 @@ let access: ReturnType<typeof createFixtureState>;
 function createFixtureState() {
   return {
     actorRole: "SUPER_ADMIN",
+    actorId,
     permissions: [...defaultPermissions],
     active: true,
     mode: "success" as Mode,
     listStatus: 200,
     reads: 0,
     mutations: [] as CapturedMutation[],
+    contact: { status: 200, writeStatus: 200, canWrite: true, effect: "INHERIT", allowed: true,
+      reads: [] as string[], writes: [] as CapturedMutation[], hold: null as Promise<void> | null,
+      extra: false, wrongSubject: false, transactions: 0, revision: null as number | null, updatedAt: createdAt,
+      invalidAck: null as "flag" | "revision" | null },
     mutationHold: null as Promise<void> | null,
   };
 }
@@ -45,10 +51,12 @@ function send(res: ServerResponse, status: number, value: unknown) {
 
 async function handleFixture(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", apiOrigin);
+  const sessionActor = req.headers.authorization === "Bearer second-admin-fixture-token" ? "second-actor"
+    : req.headers.authorization === "Bearer admin-fixture-token" ? access.actorId : null;
   if (req.method === "GET" && url.pathname === "/api/v1/user/me") {
     return send(res, 200, {
       status: "success",
-      data: { user: { id: actorId, name: "Fixture Reviewer", email: "reviewer@example.test",
+      data: { user: { id: sessionActor, name: "Fixture Reviewer", email: "reviewer@example.test",
         role: access.actorRole, permissions: access.permissions } },
     });
   }
@@ -65,13 +73,39 @@ async function handleFixture(req: IncomingMessage, res: ServerResponse) {
     const users = [
       { id: subjectId, firstName: "Mwansa", lastName: "Banda", email: longEmail,
         role: "OPERATIONS", isActive: access.active, createdAt },
-      { id: actorId, firstName: "Fixture", lastName: "Reviewer", email: "reviewer@example.test",
+      { id: sessionActor, firstName: "Fixture", lastName: "Reviewer", email: "reviewer@example.test",
         role: access.actorRole, isActive: true, createdAt },
       { id: "protected-fixture", firstName: "Protected", lastName: "Admin", email: "protected@example.test",
         role: "SUPER_ADMIN", isActive: true, createdAt },
+      { id: "second-fixture", firstName: "Second", lastName: "Reviewer", role: "ADMIN", isActive: true, createdAt },
     ];
     return send(res, 200, { status: "success", results: users.length,
       pagination: { total: users.length, page: 1, limit: 100, pages: 1 }, data: { users } });
+  }
+  const contactTarget = /^\/api\/v1\/admin\/users\/(staff-fixture|second-fixture)\/seller-contact-permission$/.exec(url.pathname)?.[1];
+  if (contactTarget) {
+    const contact = access.contact;
+    const write = req.method === "PATCH";
+    if (write) {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      contact.writes.push({ method: "PATCH", path: url.pathname, csrf: req.headers["x-csrf-token"] as string, body });
+      if (!sessionActor || sessionActor !== body.expectedActorId) return send(res, 401, { status: "fail", message: "Session changed." });
+      if (contact.writeStatus === 200) {
+        contact.transactions++; contact.revision = (contact.revision ?? 0) + 1;
+        contact.effect = body.effect; contact.allowed = body.effect !== "DENY";
+      }
+    } else if (req.method === "GET") contact.reads.push(contactTarget);
+    else return send(res, 405, {});
+    const status = write ? contact.writeStatus : contact.status;
+    const result = { status: "success", data: { policy: { userId: contact.wrongSubject ? "wrong" : contactTarget,
+      role: contactTarget === subjectId ? "OPERATIONS" : "ADMIN", updatedAt: contact.updatedAt,
+      revision: write && contact.invalidAck === "revision" ? 3 : contact.revision,
+      effect: contact.effect, allowed: contact.allowed, canWrite: contact.canWrite,
+      ...(contact.extra ? { privateDiagnostic: "internal-fixture-detail" } : {}) }, ...(write ? { changed: contact.invalidAck !== "flag" } : {}) } };
+    await contact.hold;
+    return send(res, status, status === 200 ? result : {status: "fail", message: "internal-fixture-detail"});
   }
   if (req.method === "PATCH" && /^\/api\/v1\/admin\/users\/[^/]+\/toggle-status$/.test(url.pathname)) {
     let raw = "";
@@ -216,6 +250,206 @@ function confirmPayload(isActive: boolean) {
     csrf: csrfToken,
     body: { isActive, reason, reasonCode: isActive ? "APPROVED_REACTIVATION" : "APPROVED_DEACTIVATION" },
   };
+}
+
+const contactPanel = (page: Page) => page.getByRole("region", { name: "Seller contact permission" });
+test("contact contract: unchanged decisions retain their revision; resets advance without wrapping or losing the tombstone", () => {
+  const current: ContactPolicy = { userId: subjectId, role: "OPERATIONS", updatedAt: createdAt, revision: null,
+    effect: "INHERIT", allowed: true, canWrite: true };
+  const ack = (revision: number | null, changed: boolean) => ({status:"success", data:{policy:{...current,revision},changed}});
+  for (const revision of [null, 7, 2147483647]) {
+    const before = {...current, revision};
+    expect(confirmContactPolicy(before, "INHERIT", ack(revision, false))).toEqual(before);
+    expect(() => confirmContactPolicy(before, "INHERIT", ack(revision, true))).toThrow();
+    expect(() => confirmContactPolicy(before, "INHERIT", ack(8, false))).toThrow();
+  }
+  const explicit: ContactPolicy = {...current, effect:"DENY", allowed:false, revision:7};
+  expect(confirmContactPolicy(explicit, "INHERIT", ack(8, true)).revision).toBe(8);
+  for (const revision of [null, 7, 9]) expect(() => confirmContactPolicy(explicit, "INHERIT", ack(revision, true))).toThrow();
+  expect(() => confirmContactPolicy({...explicit,revision:2147483647}, "INHERIT", ack(2147483648, true))).toThrow();
+});
+async function reviewContact(page: Page) {
+  const panel = contactPanel(page);
+  await panel.getByLabel("Assigned rule").selectOption("DENY");
+  const review = panel.getByRole("button", { name: "Review change" });
+  await panel.getByRole("textbox").fill("   why   ");
+  await expect(review).toBeDisabled();
+  await panel.getByRole("textbox").fill(`  ${reason}  `);
+  await panel.getByRole("textbox").press("Tab");
+  await expect(review).toBeFocused();
+  await page.keyboard.press("Enter");
+  const back = panel.getByRole("button", {name:"Back",exact:true});
+  await expect(back).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(review).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(back).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(panel.getByRole("button", {name:"Confirm change"})).toBeFocused();
+  return panel.getByRole("button", { name: "Confirm change" });
+}
+
+for (const width of [320, 1440]) {
+  test(`contact policy: separate assigned and effective access, deliberate save at ${width}px`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: width === 320 ? 568 : 900 });
+    await openAdmin(page);
+    const panel = contactPanel(page);
+    await expect(panel).toContainText("Assigned rule: Use role default");
+    await expect(panel).toContainText("Effective access: Allowed");
+    const submit = await reviewContact(page);
+    expect(access.contact.writes).toHaveLength(0);
+    await submit.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath("contact-confirm.png"), animations: "disabled" });
+    await submit.click();
+    await expect(panel).toContainText("Effective access: Denied");
+    await expect(panel).toContainText("Permission saved.");
+    expect(access.contact.writes).toEqual([{ method: "PATCH", path: `/api/v1/admin/users/${subjectId}/seller-contact-permission`,
+      csrf: csrfToken, body: { expectedActorId: actorId, expectedRole: "OPERATIONS", expectedUpdatedAt: createdAt, expectedRevision: null, effect: "DENY", reason } }]);
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    access.contact.canWrite = false;
+    await page.getByRole("button", { name: "Close panel" }).click();
+    await page.getByRole("button", {name: targetName, exact: true}).click();
+    await expect(panel).toContainText("read-only");
+    await expect(panel.getByRole("combobox")).toHaveCount(0);
+    expect(access.contact.writes).toHaveLength(1);
+  });
+}
+
+test("contact policy: conflict requires a deliberate fresh read and new confirmation", async ({ page }) => {
+  access.contact.writeStatus = 409;
+  await openAdmin(page);
+  await (await reviewContact(page)).click();
+  const panel = contactPanel(page);
+  await expect(panel.getByRole("alert")).toContainText("This permission changed");
+  await expect(panel.getByRole("button", { name: "Refresh permission" })).toBeFocused();
+  await expect(panel.getByRole("combobox")).toHaveCount(0);
+  expect(access.contact.reads).toEqual([subjectId]);
+  await panel.getByRole("button", { name: "Refresh permission" }).click();
+  await expect(panel.getByRole("button", { name: "Review change" })).toBeDisabled();
+  expect(access.contact.reads).toEqual([subjectId, subjectId]);
+  expect(access.contact.writes).toHaveLength(1);
+});
+
+for (const gate of ["readonly", "404", "extra", "wrong subject", "inactive", "self", "protected", "role", "permission"] as const) {
+  test(`contact policy: ${gate} cannot write`, async ({ page }) => {
+    access.contact.canWrite = gate !== "readonly";
+    access.contact.status = gate === "404" ? 404 : 200;
+    access.contact.extra = gate === "extra";
+    access.contact.wrongSubject = gate === "wrong subject";
+    access.active = gate !== "inactive";
+    if (gate === "role") access.actorRole = "TECH_ADMIN";
+    if (gate === "permission") {
+      access.permissions = defaultPermissions.filter(p => p !== "manage_roles");
+      await page.goto(`${appOrigin}/admin/access`);
+      await expect(page.getByRole("heading", { name: "Page unavailable" })).toBeVisible();
+      expect(access.contact.reads).toEqual([]);
+      expect(access.contact.writes).toEqual([]);
+      return;
+    }
+    const sheet = await openAdmin(page, gate === "self" ? "Fixture Reviewer" : gate === "protected" ? "Protected Admin" : targetName);
+    if (gate === "readonly") await expect(contactPanel(page)).toContainText("read-only");
+    else if (["404","extra","wrong subject"].includes(gate)) await expect(contactPanel(page)).toContainText("unavailable");
+    else { await expect(contactPanel(page)).toHaveCount(0); expect(access.contact.reads).toEqual([]); }
+    await expect(sheet).not.toContainText("internal-fixture-detail");
+    await expect(sheet.getByRole("combobox")).toHaveCount(0);
+    expect(access.contact.writes).toEqual([]);
+  });
+}
+
+test("contact policy: late target read and save cannot populate another selected account", async ({ page }) => {
+  for (const operation of ["read", "save"]) {
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    access.contact.hold = operation === "read" ? hold : null;
+    try {
+      const sheet = await openAdmin(page);
+      if (operation === "save") {
+        const submit = await reviewContact(page);
+        access.contact.hold = hold;
+        await submit.click();
+        await expect.poll(() => access.contact.writes.length).toBe(1);
+      } else await expect.poll(() => access.contact.reads.includes(subjectId)).toBe(true);
+      await sheet.getByRole("button", { name: "Close panel" }).click();
+      access.contact.hold = null; access.contact.canWrite = false;
+      await page.getByRole("button", { name: "Second Reviewer" }).click();
+      await expect(contactPanel(page)).toContainText("read-only");
+      release();
+      await expect(contactPanel(page).getByRole("combobox")).toHaveCount(0);
+      await expect(contactPanel(page)).not.toContainText("Permission saved.");
+    } finally { release(); access.contact.hold = null; access.contact.canWrite = true; }
+  }
+});
+
+test("contact policy: a session departure invalidates a prepared decision across targets and account change", async ({ page }) => {
+  const sheet = await openAdmin(page);
+  await reviewContact(page);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  await expect(sheet.getByRole("button", { name: "Confirm change" })).toHaveCount(0);
+  await sheet.getByRole("button", { name: "Close panel" }).click();
+  await page.getByRole("button", { name: "Second Reviewer" }).click();
+  access.actorId = "another-actor";
+  access.permissions = defaultPermissions.filter(p => p !== "manage_roles");
+  await sheet.getByRole("button", { name: /Reopen Access Control/ }).click();
+  await expect(page.getByRole("heading", { name: "Page unavailable" })).toBeVisible();
+  await expect(contactPanel(page)).toHaveCount(0);
+  expect(access.contact.reads).toEqual([subjectId]);
+  expect(access.contact.writes).toEqual([]);
+});
+
+test("contact policy: a cookie switch in a visible window fences the old actor before any fixture transaction", async ({ context, page }) => {
+  await openAdmin(page);
+  const submit = await reviewContact(page);
+  await context.addCookies([{name:"zogular_admin_session", value:"second-admin-fixture-token", url:appOrigin, httpOnly:true}]);
+  expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
+  await submit.click();
+  const reopen = page.getByRole("button", {name:/Reopen Access Control/});
+  await expect(reopen).toBeVisible();
+  await expect(contactPanel(page)).toHaveCount(0);
+  expect(access.contact.writes.map(write => write.body)).toEqual([expect.objectContaining({ expectedActorId: actorId })]);
+  expect(access.contact.transactions).toBe(0);
+  await reopen.click();
+  await page.getByRole("button", { name: targetName, exact: true }).click();
+  await expect(contactPanel(page)).toContainText("Assigned rule: Use role default");
+  expect(access.contact.writes).toHaveLength(1);
+  await (await reviewContact(page)).click();
+  await expect(contactPanel(page)).toContainText("Permission saved.");
+  expect(access.contact.writes[1].body).toMatchObject({expectedActorId:"second-actor"});
+  expect(access.contact.transactions).toBe(1);
+});
+
+for (const invalid of [
+  { effect: "ALLOW", allowed: true, revision: null },
+  { effect: "DENY", allowed: false, revision: null },
+  { effect: "ALLOW", allowed: false, revision: 1 },
+  { effect: "DENY", allowed: true, revision: 1 },
+]) {
+  test(`contact policy: rejects inconsistent ${invalid.effect} allowed=${invalid.allowed} revision=${invalid.revision}`, async ({page}) => {
+    Object.assign(access.contact, invalid);
+    await openAdmin(page);
+    await expect(contactPanel(page).getByRole("alert")).toContainText("unavailable");
+    await expect(contactPanel(page).getByRole("combobox")).toHaveCount(0);
+    expect(access.contact.writes).toEqual([]);
+  });
+}
+
+for (const malformed of ["extra field", "changed target timestamp", "wrong change flag", "skipped revision"] as const) {
+  test(`contact policy: ${malformed} in save confirmation cannot authorize another write`, async ({ page }) => {
+    await openAdmin(page);
+    const submit = await reviewContact(page);
+    if (malformed === "extra field") access.contact.extra = true;
+    else if (malformed === "changed target timestamp") access.contact.updatedAt = "2026-01-01T10:00:00.001Z";
+    else access.contact.invalidAck = malformed === "wrong change flag" ? "flag" : "revision";
+    await submit.click();
+    const panel = contactPanel(page);
+    await expect(panel.getByRole("alert")).toContainText("could not be confirmed");
+    await expect(panel.getByRole("button", { name: "Refresh permission" })).toBeFocused();
+    await expect(panel).not.toContainText("internal-fixture-detail");
+    await expect(panel.getByRole("button", { name: "Confirm change" })).toHaveCount(0);
+    access.contact.extra = false;
+    await panel.getByRole("button", { name: "Refresh permission" }).click();
+    await expect(panel).toContainText("Effective access: Denied");
+    expect(access.contact.writes).toHaveLength(1);
+  });
 }
 
 test("revokes and restores access once per confirmation using the strict audited PATCH contract", async ({ page }) => {

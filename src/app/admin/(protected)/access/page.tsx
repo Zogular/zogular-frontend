@@ -10,8 +10,9 @@ import {
 import { useAdminIdentity } from "@/components/admin/AdminShell";
 import { Button } from "@/components/ui/button";
 import { AdminAccessStatusDialog } from "@/features/admin-access/components/AdminAccessStatusDialog";
+import { AdminContactPermissionPanel } from "@/features/admin-access/components/AdminContactPermissionPanel";
 import { formatAdminDateTime, toTitleCase } from "@/lib/admin-format";
-import { adminAccessApi, type AdminAccessStatus, type AdminUserRecord } from "@/services/admin/access";
+import { adminAccessApi, isContactRole, type AdminAccessStatus, type AdminUserRecord } from "@/services/admin/access";
 import { adminIdentityHasPermission } from "@/services/admin/session";
 import { ApiError } from "@/services/api";
 
@@ -37,6 +38,7 @@ export default function AdminAccessPage() {
             [...authorizedIdentity.claims.permissions].sort(),
           ])}
           actorId={authorizedIdentity.id}
+          canManageContact={authorizedIdentity.claims.role === "SUPER_ADMIN" && adminIdentityHasPermission(authorizedIdentity, "manage_roles")}
           canChangeStatus={authorizedIdentity.claims.role === "SUPER_ADMIN" && adminIdentityHasPermission(authorizedIdentity, "edit_users")}
         />
       ) : (
@@ -47,7 +49,7 @@ export default function AdminAccessPage() {
 }
 
 /** Keyed by authenticated authority so an identity change never renders a previous directory or decision. */
-function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChangeStatus: boolean }) {
+function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorId: string; canChangeStatus: boolean; canManageContact: boolean }) {
   const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState<{ message: string; signInRequired?: boolean } | null>(null);
@@ -55,6 +57,19 @@ function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChan
   const [refreshRequired, setRefreshRequired] = useState(false);
   const listRequest = useRef<AbortController | null>(null);
   const selectedAdmin = admins.find((admin) => admin.id === selectedAdminId);
+  const [contactSessionCurrent, setContactSessionCurrent] = useState(true);
+  const expireContactSession = useCallback(() => setContactSessionCurrent(false), []);
+  useEffect(() => {
+    if (!canManageContact) return;
+    const visibility = () => { if (document.hidden) expireContactSession(); };
+    visibility();
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", expireContactSession);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", expireContactSession);
+    };
+  }, [canManageContact, expireContactSession]);
 
   const fetchAdminsList = useCallback(async () => {
     if (listRequest.current) return;
@@ -62,7 +77,7 @@ function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChan
     listRequest.current = controller;
 
     try {
-      const result = await adminAccessApi.fetchAdmins(controller.signal);
+      const result = await adminAccessApi.fetchAdmins(controller.signal, canManageContact);
       if (controller.signal.aborted) return;
       setAdmins(result);
       setSelectedAdminId((current) => result.some((admin) => admin.id === current) ? current : null);
@@ -85,7 +100,7 @@ function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChan
         setLoading(false);
       }
     }
-  }, []);
+  }, [canManageContact]);
 
   useEffect(() => {
     void fetchAdminsList();
@@ -219,7 +234,7 @@ function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChan
             </div>
 
             {recovery}
-            {canChangeStatus && actorId !== selectedAdmin.id && selectedAdmin.role !== "SUPER_ADMIN" ? (
+            {canChangeStatus && actorId !== selectedAdmin.id && selectedAdmin.role !== "SUPER_ADMIN" && selectedAdmin.role !== "ADMIN" ? (
               <div className="rounded-3xl border border-sky-200 bg-sky-50/60 p-4">
                 <h3 className="text-sm font-black text-sky-950">Security Control</h3>
                 <div className="mt-4">
@@ -235,6 +250,14 @@ function AdminDirectory({ actorId, canChangeStatus }: { actorId: string; canChan
                 </div>
               </div>
             ) : null}
+            {canManageContact && actorId !== selectedAdmin.id && selectedAdmin.isActive && isContactRole(selectedAdmin.role) &&
+              !loading && !failure && !refreshRequired ? (
+                contactSessionCurrent
+                  ? <AdminContactPermissionPanel key={JSON.stringify([selectedAdmin.id, selectedAdmin.role])}
+                      actorId={actorId} id={selectedAdmin.id} role={selectedAdmin.role} name={getAdminName(selectedAdmin)}
+                      onSessionExpired={expireContactSession} />
+                  : <Button variant="outline" onClick={() => window.location.reload()}>Reopen Access Control to verify your session</Button>
+              ) : null}
           </div>
         ) : (
           <AdminEmptyState title="No admin selected" description="Select an account from the directory." />
