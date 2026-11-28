@@ -23,6 +23,8 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
   const authenticatedUser = auth.status === "authenticated" ? auth.user : null;
   const scopeKey = `${orderId}:${auth.status}:${authenticatedUser?.id ?? ""}:${authSnapshot}`;
 
+  const [committedScope, setCommittedScope] = React.useState(scopeKey);
+  const scopeReady = committedScope === scopeKey;
   const [invoice, setInvoice] = React.useState<Invoice | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<unknown>(null);
@@ -37,8 +39,13 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
   const readAbortRef = React.useRef<AbortController | null>(null);
   const cancelInFlightRef = React.useRef(false);
 
+  const isCurrentScope = React.useCallback(
+    () => activeScopeKeyRef.current === scopeKey && getAuthSessionSnapshot() === authSnapshot,
+    [authSnapshot, scopeKey],
+  );
+
   const loadInvoice = React.useCallback(async () => {
-    if (!authenticatedUser) return;
+    if (!authenticatedUser || !isCurrentScope()) return;
     readAbortRef.current?.abort();
     const controller = new AbortController();
     readAbortRef.current = controller;
@@ -61,7 +68,7 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
         readAbortRef.current = null;
       }
     }
-  }, [authenticatedUser, orderId]);
+  }, [authenticatedUser, isCurrentScope, orderId]);
 
   React.useEffect(() => {
     scopeGenerationRef.current += 1;
@@ -70,6 +77,7 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
     readAbortRef.current = null;
     cancelInFlightRef.current = false;
 
+    setCommittedScope(scopeKey);
     setDialogOpen(false);
     setIsSubmitting(false);
     setIsCheckingStatus(false);
@@ -98,7 +106,7 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
       generation: number,
       mode: "conflict" | "ambiguous" | "manual",
     ) => {
-      if (!authenticatedUser) return;
+      if (!authenticatedUser || !isCurrentScope() || scopeGenerationRef.current !== generation) return;
       readAbortRef.current?.abort();
       const controller = new AbortController();
       readAbortRef.current = controller;
@@ -186,31 +194,33 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
         }
       }
     },
-    [authenticatedUser, orderId],
+    [authenticatedUser, isCurrentScope, orderId],
   );
 
   const openDialog = React.useCallback(() => {
-    if (!invoice?.canCancel || retransmissionLocked || isSubmitting) return;
+    if (!scopeReady || !isCurrentScope() || !invoice?.canCancel || retransmissionLocked || isSubmitting) return;
     if (feedback?.kind === "csrf-expired") {
       setFeedback(null);
     }
     setDialogOpen(true);
-  }, [feedback?.kind, invoice?.canCancel, isSubmitting, retransmissionLocked]);
+  }, [feedback?.kind, invoice?.canCancel, isCurrentScope, isSubmitting, retransmissionLocked, scopeReady]);
 
   const handleDialogOpenChange = React.useCallback(
     (nextOpen: boolean) => {
-      if (isSubmitting && !nextOpen) return;
+      if (!scopeReady || !isCurrentScope() || (isSubmitting && !nextOpen)) return;
       if (!nextOpen && feedback?.kind === "csrf-expired") {
         setFeedback(null);
       }
       setDialogOpen(nextOpen);
     },
-    [feedback?.kind, isSubmitting],
+    [feedback?.kind, isCurrentScope, isSubmitting, scopeReady],
   );
 
   const confirmCancellation = React.useCallback(async () => {
     if (
-      cancelInFlightRef.current
+      !scopeReady
+      || !isCurrentScope()
+      || cancelInFlightRef.current
       || isSubmitting
       || retransmissionLocked
       || !authenticatedUser
@@ -222,12 +232,6 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
     }
 
     const generation = scopeGenerationRef.current;
-    const expectedSnapshot = authSnapshot;
-    const currentSnapshot = getAuthSessionSnapshot();
-    if (currentSnapshot !== expectedSnapshot || activeScopeKeyRef.current !== scopeKey) {
-      return;
-    }
-
     cancelInFlightRef.current = true;
     setIsSubmitting(true);
     if (feedback?.kind === "csrf-expired") {
@@ -287,33 +291,34 @@ export function useBuyerOrderCancellation(orderId: string, auth: ClientAuthState
       }
     }
   }, [
-    authSnapshot,
     authenticatedUser,
     feedback?.kind,
     invoice,
+    isCurrentScope,
     isSubmitting,
     orderId,
     reconcileReadOnly,
     retransmissionLocked,
-    scopeKey,
+    scopeReady,
   ]);
 
   const checkOrderStatus = React.useCallback(async () => {
-    if (isCheckingStatus || isSubmitting) return;
+    if (!scopeReady || isCheckingStatus || isSubmitting) return;
     await reconcileReadOnly(scopeGenerationRef.current, "manual");
-  }, [isCheckingStatus, isSubmitting, reconcileReadOnly]);
+  }, [isCheckingStatus, isSubmitting, reconcileReadOnly, scopeReady]);
 
+  // A new order or session can render before the effect clears the previous state.
   return {
-    invoice,
-    loading,
-    loadError,
+    invoice: scopeReady ? invoice : null,
+    loading: !scopeReady || loading,
+    loadError: scopeReady ? loadError : null,
     loadInvoice,
-    dialogOpen,
-    isSubmitting,
-    isCheckingStatus,
-    retransmissionLocked,
-    feedback,
-    canShowCancelAction: Boolean(invoice?.canCancel && !retransmissionLocked),
+    dialogOpen: scopeReady && dialogOpen,
+    isSubmitting: scopeReady && isSubmitting,
+    isCheckingStatus: scopeReady && isCheckingStatus,
+    retransmissionLocked: scopeReady && retransmissionLocked,
+    feedback: scopeReady ? feedback : null,
+    canShowCancelAction: Boolean(scopeReady && invoice?.canCancel && !retransmissionLocked),
     openDialog,
     handleDialogOpenChange,
     confirmCancellation,
