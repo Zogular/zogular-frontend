@@ -165,6 +165,12 @@ function isSupportReplyPost(method: string, path: string[]): boolean {
     isOpaqueSegment(ticketId);
 }
 
+function isBuyerCancellationPost(method: string, path: string[]): boolean {
+  if (method !== "POST" || path.length !== 3) return false;
+  const [resource, orderId, action] = path;
+  return /^orders$/i.test(resource) && isOpaqueSegment(orderId) && /^cancel$/i.test(action);
+}
+
 function isListingRevisionWrite(method: string, path: string[]): boolean {
   const [area, resource, productId, revisions, action, target, suffix] = path;
   if (!/^products$/i.test(resource) || !/^listing-revisions$/i.test(revisions) || !isOpaqueSegment(productId)) {
@@ -240,7 +246,8 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const buyerCancellation = isBuyerCancellationPost(method, path);
+  const rejectRedirect = supportReply || listingRevisionWrite || buyerCancellation;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -252,6 +259,12 @@ async function handler(request: Request, context: RouteContext) {
     });
   } catch (error) {
     if (!rejectRedirect) throw error;
+    if (buyerCancellation) {
+      return NextResponse.json(
+        { status: "fail", message: "We could not confirm whether your order was cancelled." },
+        { status: 502, headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
     return NextResponse.json(
       { status: "fail", message: supportReply
         ? "We could not confirm whether your reply was sent."

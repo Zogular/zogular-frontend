@@ -340,6 +340,57 @@ test("proxy leaves redirect behavior unchanged outside the exact Support reply P
 const vendorRevisionPath = ["vendor", "products", "product-fixture", "listing-revisions"];
 const adminRevisionPath = ["admin", ...vendorRevisionPath.slice(1)];
 
+test("proxy sends buyer cancellation once, refuses redirects, and preserves the backend outcome", async () => {
+  for (const status of [200, 409, 502] as const) {
+    const path = ["OrDeRs", "order-fixture", "CaNcEl"];
+    const payload = { status: "fixture" };
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname).toBe("/api/v1/OrDeRs/order-fixture/CaNcEl");
+      expect(init.redirect).toBe("error");
+      expect(new Headers(init.headers).get("X-CSRF-Token")).toBe("incoming-csrf");
+      if (status === 502) throw new TypeError("Synthetic private upstream diagnostic");
+      return jsonResponse(payload, status);
+    });
+    try {
+      const result = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+      expect(result.status).toBe(status);
+      expect(result.headers.get("Location")).toBeNull();
+      if (status === 502) expect(result.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(await result.json()).toEqual(status === 502
+        ? { status: "fail", message: "We could not confirm whether your order was cancelled." }
+        : payload);
+      expect(fetchMock.calls.map(({ method, redirect }) => ({ method, redirect }))).toEqual([
+        { method: "POST", redirect: "error" },
+      ]);
+    } finally {
+      fetchMock.restore();
+    }
+  }
+});
+
+test("proxy leaves reads and unrelated order mutations outside the cancellation guard", async () => {
+  const scope = [
+    ["GET", ["orders", "order-fixture"], proxyGet],
+    ["POST", ["orders", "quote"], proxyPost],
+    ["PATCH", ["orders", "order-fixture", "status"], proxyPatch],
+    ["POST", ["orders", "order-fixture", "cancel", "extra"], proxyPost],
+  ] as const;
+  const fetchMock = installFetchMock((_url, init) => {
+    expect(init.redirect).toBeUndefined();
+    return jsonResponse({ status: "success" });
+  });
+  try {
+    for (const [method, segments, handler] of scope) {
+      const path = [...segments];
+      const result = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(result.status).toBe(200);
+    }
+    expect(fetchMock.calls.map(call => call.method)).toEqual(scope.map(([method]) => method));
+  } finally {
+    fetchMock.restore();
+  }
+});
+
 test("proxy configures listing revision writes without redirects and preserves upstream status and CSRF", async () => {
   const scope = [
     ["POST", vendorRevisionPath, proxyPost, 201],
