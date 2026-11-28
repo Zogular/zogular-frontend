@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Request } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
@@ -1211,6 +1211,54 @@ async function advanceMobileCheckoutToReview(page: Page) {
   if (await reviewOrder.isVisible()) await reviewOrder.click();
 }
 
+async function expectTextContrast(text: Locator) {
+  await expect(text).toBeVisible();
+  await expect.poll(() => text.evaluate((element) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const pixel = canvas.getContext("2d", { willReadFrequently: true });
+    if (!pixel) throw new Error("A browser color sample is required.");
+    const solidLayers: string[] = [];
+    const foreground = getComputedStyle(element).color;
+    let opacity = 1;
+    const paint = (color: string) => {
+      pixel.fillStyle = color;
+      pixel.fillRect(0, 0, 1, 1);
+    };
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.backgroundImage !== "none") throw new Error("Contrast fixture expects solid CSS background layers.");
+      opacity *= Number(style.opacity);
+      solidLayers.push(style.backgroundColor);
+      pixel.clearRect(0, 0, 1, 1);
+      paint(style.backgroundColor);
+      if (pixel.getImageData(0, 0, 1, 1).data[3] === 255 || style.backdropFilter !== "none") break;
+    }
+    const luminance = () => {
+      const [red, green, blue] = pixel.getImageData(0, 0, 1, 1).data;
+      const linear = (channel: number) => {
+        const value = channel / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue);
+    };
+    // A translucent drawer can sit over arbitrary content: bound its surface with both backdrop extremes.
+    const samples = ["#000", "#fff"].map((backdrop) => {
+      paint(backdrop);
+      for (const color of [...solidLayers].reverse()) paint(color);
+      const background = luminance();
+      pixel.globalAlpha = opacity;
+      paint(foreground);
+      pixel.globalAlpha = 1;
+      return { background, text: luminance() };
+    });
+    if ((samples[0].text - samples[0].background) * (samples[1].text - samples[1].background) <= 0) return 1;
+    return Math.min(...samples.map(({ background, text: foreground }) =>
+      (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05),
+    ));
+  }), { message: "Visible text must contrast at least 4.5:1 against its rendered surface." }).toBeGreaterThanOrEqual(4.5);
+}
+
 function isProtectedCheckoutRequest(request: Request): boolean {
   const url = new URL(request.url());
   return url.pathname.endsWith("/user/addresses")
@@ -1257,7 +1305,7 @@ test.describe("guest stock route", () => {
   });
   for (const width of [320, 390, 1440]) {
     test(`guest stock route at ${width}px`, async ({ page, context }, info) => {
-      await page.setViewportSize({ width, height: width <= 390 ? 844 : 900 });
+      await page.setViewportSize({ width, height: width === 320 ? 568 : width === 390 ? 844 : 900 });
       await context.routeWebSocket("**/*", (ws) => ws.close());
       await context.route("**/*", (route) => {
         const request = route.request();
@@ -1325,21 +1373,59 @@ test.describe("guest stock route", () => {
         }
       };
       await expect(subtotal).toHaveText("K500");
+      await expectTextContrast(subtotal);
+      await expectTextContrast(page.getByRole("link", { name: "Proceed to checkout", exact: true }));
       await expect(plus.first()).toBeDisabled();
       await verifyNote(plus.first(), "Only 1 available", "cart-single");
       await expect(plus.last()).not.toHaveAttribute("aria-describedby", /.+/);
       await plus.last().click();
       await expect(subtotal).toHaveText("K750");
       {
-        await page.getByRole("button", { name: "Open cart" }).click();
-        const drawer = page.getByRole("dialog");
+        const openCart = page.getByRole("button", { name: "Open cart", exact: true });
+        await openCart.press("Enter");
+        const drawer = page.getByRole("dialog", { name: /^Your Cart/ });
+        const closeCart = drawer.getByRole("button", { name: "Close cart", exact: true });
+        const checkout = drawer.getByRole("link", { name: "Proceed to checkout", exact: true });
+        const drawerSubtotal = drawer.getByTestId("cart-drawer-items-subtotal");
+        await expect(closeCart).toBeFocused();
+        await expect(drawer.getByText("Items subtotal", { exact: true })).toHaveCount(1);
+        await expect(drawer.getByText("Delivery is calculated at checkout, where you’ll see your final total.", { exact: true })).toBeVisible();
+        await expect(drawer.getByText("Total", { exact: true })).toHaveCount(0);
+        await expect(drawer.getByText(/Lusaka Area/)).toHaveCount(0);
+        await expect(drawerSubtotal).toHaveText("K750");
+        await expect(drawer.getByText("K750", { exact: true })).toHaveCount(1);
         await expect(drawer.getByRole("button", { name: "Increase Single listing quantity" })).toBeDisabled();
         const more = drawer.getByRole("button", { name: "Increase Counted listing quantity" });
-        await more.click();
+        await more.press("Enter");
         await expect(more).toBeDisabled();
+        await expect(drawerSubtotal).toHaveText("K1,000");
+        await expect(drawer.getByText("K1,000", { exact: true })).toHaveCount(1);
+        await expect(checkout).toHaveAttribute("href", "/checkout");
+        await page.mouse.move(0, 0);
+        await expectTextContrast(drawerSubtotal);
+        await expectTextContrast(checkout);
+        await checkout.focus();
+        await expect(checkout).toBeFocused();
+        const bounds = await drawer.boundingBox();
+        const viewport = page.viewportSize();
+        expect(bounds).not.toBeNull();
+        expect(viewport).not.toBeNull();
+        for (const control of [drawerSubtotal, checkout]) {
+          await expect(control).toBeInViewport({ ratio: 1 });
+          const box = await control.boundingBox();
+          expect(box).not.toBeNull();
+          expect(box!.x).toBeGreaterThanOrEqual(Math.max(0, bounds!.x) - 1);
+          expect(box!.y).toBeGreaterThanOrEqual(Math.max(0, bounds!.y) - 1);
+          expect(box!.x + box!.width).toBeLessThanOrEqual(Math.min(viewport!.width, bounds!.x + bounds!.width) + 1);
+          expect(box!.y + box!.height).toBeLessThanOrEqual(Math.min(viewport!.height, bounds!.y + bounds!.height) + 1);
+        }
+        await page.keyboard.press("Tab");
+        await expect(closeCart).toBeFocused();
         await verifyNote(drawer.getByRole("button", { name: "Increase Single listing quantity" }), "Only 1 available", "drawer-single");
         await photo("drawer");
-        await drawer.getByRole("button", { name: "Close cart" }).click();
+        await page.keyboard.press("Escape");
+        await expect(drawer).toBeHidden();
+        await expect(openCart).toBeFocused();
       }
       await page.reload();
       await expect(subtotal).toHaveText("K1,000");
@@ -1472,7 +1558,21 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
         expect(second.y).toBeCloseTo(first.y, 0);
         expect(second.x).toBeGreaterThanOrEqual(first.x + first.width);
       }
+      const cashDueLabel = card.getByText("Cash due on delivery", { exact: true });
+      const cashDueAmount = cashDueLabel.locator("..").getByText("K500", { exact: true });
+      await expectTextContrast(cashDueLabel);
+      await expectTextContrast(cashDueAmount);
+      expect(await view.evaluate((element) => element.matches(":hover"))).toBe(false);
+      await expectTextContrast(view);
       await page.screenshot({ path: path.resolve(`output/playwright/consumer-cart-checkout-integrity/confirmation-${width}.png`), fullPage: true });
+
+      await view.hover();
+      await expect.poll(() => view.evaluate((element) => ({
+        hovered: element.matches(":hover"),
+        background: getComputedStyle(element).backgroundColor,
+      })), { message: "View order must reach its final hover background." })
+        .toEqual({ hovered: true, background: "rgb(0, 125, 58)" });
+      await expectTextContrast(view);
     });
   }
 
@@ -1607,13 +1707,22 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
         localStorage.setItem("zogular_auth_user", JSON.stringify({ id: "owner-a", firstName: "Ada", lastName: "Buyer", email: "owner-a@example.test" }));
       });
       const diagnostics = collectDiagnostics(page);
+      const inspectQuoteStates = viewport.width === 1440;
+      const releaseAddresses = deferred<void>();
+      const releaseQuote = deferred<void>();
       await page.route("**/api/backend/**", async (route) => {
         const request = route.request();
         const url = new URL(request.url());
         if (url.pathname.endsWith("/user/me")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(userPayload()) });
         if (url.pathname.endsWith("/cart") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(cartPayload()) });
-        if (url.pathname.endsWith("/user/addresses")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(addressPayload()) });
-        if (url.pathname.endsWith("/orders/quote")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(quotePayload()) });
+        if (url.pathname.endsWith("/user/addresses")) {
+          if (inspectQuoteStates) await releaseAddresses.promise;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(addressPayload()) });
+        }
+        if (url.pathname.endsWith("/orders/quote")) {
+          if (inspectQuoteStates) await releaseQuote.promise;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(quotePayload()) });
+        }
         if (url.pathname.endsWith("/wishlist")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "success", results: 0, pagination: { total: 0, page: 1, limit: 100, pages: 0 }, data: { items: [] } }) });
         if (url.pathname.endsWith("/auth/csrf-token")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: { csrfToken: "fixture-csrf" } }) });
         return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "success", data: { categories: [] } }) });
@@ -1629,8 +1738,21 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
       }
       await page.getByRole("link", { name: "Proceed to Checkout" }).focus();
       await expect(page.getByRole("link", { name: "Proceed to Checkout" })).toBeFocused();
-      await page.goto(`${baseUrl}/checkout`, { waitUntil: "networkidle" });
-      await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
+      const dueNow = page.getByTestId("checkout-delivery-due-now");
+      try {
+        await page.goto(`${baseUrl}/checkout`, { waitUntil: inspectQuoteStates ? "domcontentloaded" : "networkidle" });
+        await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
+        if (inspectQuoteStates) {
+          await expect(dueNow).toHaveText("Pending");
+          await expectTextContrast(dueNow);
+          releaseAddresses.resolve();
+          await expect(dueNow).toHaveText("...");
+          await expectTextContrast(dueNow);
+        }
+      } finally {
+        releaseAddresses.resolve();
+        releaseQuote.resolve();
+      }
       await advanceMobileCheckoutToReview(page);
       await expect.poll(async () => page.getByText("K550", { exact: true }).evaluateAll((elements) => (
         elements.filter((element) => {
@@ -1639,6 +1761,12 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
           return rectangle.width > 0 && rectangle.height > 0 && style.visibility !== "hidden";
         }).length
       ))).toBeGreaterThan(0);
+      await expect(dueNow).toHaveText("K50");
+      await expectTextContrast(dueNow);
+      const placeOrder = page.getByRole("button", { name: "Place Order Now", exact: true });
+      await expect(placeOrder).toBeEnabled();
+      await page.mouse.move(0, 0);
+      await expectTextContrast(placeOrder);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
       expect(diagnostics).toEqual({ consoleErrors: [], pageErrors: [], unexpectedFailedRequests: [], unexpectedBadResponses: [] });
       await page.screenshot({ path: path.resolve(`output/playwright/consumer-cart-checkout-integrity/checkout-${viewport.name}.png`), fullPage: true });
@@ -1794,24 +1922,83 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
   }
 
   test("closing the submitting tab before its response preserves owner receipt recovery", async ({ page, context }, info) => {
-    const dispatched = deferred<void>();
-    let posts = 0, receipts = 0, committed = false;
+    let posts = 0, aborts = 0, unexpectedMutations = 0, receipts = 0, committed = false;
+    let intercepted: import("@playwright/test").Request | undefined;
+    let abortedRequests = 0, mutationResponses = 0;
+    page.on("requestfailed", request => {
+      if (request === intercepted && request.failure()?.errorText === "net::ERR_ABORTED") abortedRequests++;
+    });
+    page.on("response", response => {
+      if (response.request() === intercepted) mutationResponses++;
+    });
+    const readTransport = () => page.evaluate(() => {
+      const read = Reflect.get(window, "__checkoutTabCloseTransport");
+      if (typeof read !== "function") throw new Error("Missing originating transport counter");
+      return read() as { forwarded: number; rejected: number; responses: number };
+    });
+    // Let Chrome dispatch the first exact create, but keep its outcome from the app.
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch;
+      const counts = { forwarded: 0, rejected: 0, responses: 0 };
+      const held = new Promise<Response>(() => {});
+      Object.defineProperty(window, "__checkoutTabCloseTransport", { value: () => ({ ...counts }) });
+      window.fetch = function (this: Window, input, init) {
+        if (counts.forwarded === 0) {
+          const request = input instanceof Request ? input : undefined;
+          const method = init?.method ?? request?.method;
+          let exact = false;
+          if (typeof method === "string" && method.toUpperCase() === "POST") {
+            try {
+              exact = new URL(request?.url ?? String(input), document.baseURI).href ===
+                location.origin + "/api/backend/orders";
+            } catch { /* Native fetch handles invalid inputs unchanged. */ }
+          }
+          if (exact) {
+            counts.forwarded++;
+            return nativeFetch.call(this, input, init).then(
+              () => { counts.responses++; return held; },
+              error => {
+                if (!(error instanceof TypeError)) throw error;
+                counts.rejected++;
+                return held;
+              },
+            );
+          }
+        }
+        return nativeFetch.call(this, input, init);
+      };
+    });
     await context.addInitScript(() => localStorage.setItem("zogular_auth_user", JSON.stringify({
       id: "owner-a", firstName: "Ada", lastName: "Buyer", email: "owner-a@example.test",
     })));
     await context.route("**/api/backend/**", async route => {
-      const path = new URL(route.request().url()).pathname.replace("/api/backend", "");
+      const request = route.request();
+      const method = request.method();
+      const url = request.url();
+      if (method === "POST" && url === baseUrl + "/api/backend/orders/quote") {
+        return route.fulfill({ json: quotePayload({ cartGeneration: IDS.cart }) });
+      }
+      if (method === "POST" && url === baseUrl + "/api/backend/orders" && posts === 0 && request.frame().page() === page) {
+        posts++;
+        intercepted = request;
+        let sameGeneration = false;
+        try { sameGeneration = request.postDataJSON()?.cartGeneration === IDS.cart; }
+        catch { /* Report the fixed assertion only, after terminating the route. */ }
+        await route.abort("aborted");
+        aborts++;
+        expect(sameGeneration, "Create used the fixture generation").toBe(true);
+        return;
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        unexpectedMutations++;
+        return route.abort("aborted");
+      }
+      const path = new URL(url).pathname.replace("/api/backend", "");
       if (path === "/user/me") return route.fulfill({ json: userPayload() });
       if (path === "/user/addresses") return route.fulfill({ json: addressPayload() });
       if (path === "/cart") return route.fulfill({ json: cartPayload({ generation: IDS.cart }) });
       if (path === "/orders/quote") return route.fulfill({ json: quotePayload({ cartGeneration: IDS.cart }) });
       if (path === "/auth/csrf-token") return route.fulfill({ json: { data: { csrfToken: "fixture" } } });
-      if (path === "/orders" && route.request().method() === "POST") {
-        expect(route.request().postDataJSON().cartGeneration).toBe(IDS.cart);
-        posts++;
-        dispatched.resolve();
-        return; // Leave the request paused until Chrome closes the originating tab.
-      }
       if (path === "/orders/checkout-receipt/" + IDS.cart && route.request().method() === "GET") {
         receipts++;
         return route.fulfill(committed ? { json: receiptFor(IDS.cart) } : { status: 404, json: {} });
@@ -1836,10 +2023,22 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
     });
     await place.click();
     await expect(page.getByText("This tab did not send an order.", { exact: false })).toBeVisible();
-    expect(posts).toBe(0);
+    expect([posts, aborts, receipts, unexpectedMutations]).toEqual([0, 0, 0, 0]);
+    expect(await readTransport()).toEqual({ forwarded: 0, rejected: 0, responses: 0 });
     await place.click();
-    await dispatched.promise;
+    await expect.poll(() => [posts, aborts, abortedRequests, mutationResponses, receipts, unexpectedMutations], {
+      message: "Exactly one fixture create was intercepted and aborted without a response",
+    }).toEqual([1, 1, 1, 0, 0, 0]);
+    await expect.poll(readTransport, { message: "Only the originating fetch lost its response" })
+      .toEqual({ forwarded: 1, rejected: 1, responses: 0 });
+    await expect(page.getByRole("button", { name: "Check order status" })).toHaveCount(0);
+    for (const name of ["Order outcome not confirmed", "Existing order found", "Order confirmed by Zogular"]) {
+      await expect(page.getByRole("heading", { name, exact: true })).toHaveCount(0);
+    }
+    expect(new URL(page.url()).pathname === "/checkout", "Submitting page stayed on checkout").toBe(true);
+    expect(unexpectedMutations, "No unmodeled mutation before close").toBe(0);
     await page.close();
+    expect(page.isClosed()).toBe(true);
     const reopened = await context.newPage();
     await fulfillStaticDependencies(reopened);
     await reopened.goto(baseUrl + "/checkout", { waitUntil: "networkidle" });
@@ -1849,6 +2048,7 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
     expect([posts, receipts]).toEqual([1, 0]);
     await check.click();
     await expect(reopened.getByText("No receipt is available yet.", { exact: false })).toBeVisible();
+    expect([posts, aborts, receipts]).toEqual([1, 1, 1]);
     await reopened.screenshot({ path: info.outputPath("reopened-receipt-pending.png") });
     await failCheckoutStorage(reopened, "fence");
     committed = true;
@@ -1861,7 +2061,7 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
     await expect(reopened).toHaveURL(baseUrl + "/account/orders/" + IDS.order);
     await expect(reopened.getByRole("heading", { name: "RECEIPT", exact: true })).toBeVisible();
     expect(await reopened.evaluate(() => Object.keys(localStorage).some(k => k.startsWith("zg-checkout:owner-a:attempt:")))).toBe(true);
-    expect([posts, receipts]).toEqual([1, 2]);
+    expect([posts, aborts, receipts, unexpectedMutations]).toEqual([1, 1, 2, 0]);
   });
 
   for (const width of [320, 1440]) {

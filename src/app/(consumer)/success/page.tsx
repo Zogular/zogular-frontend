@@ -10,6 +10,7 @@ import { ApiError } from "@/services/api";
 import { appendNextPath } from "@/services/auth-intent";
 import { useAuthSession, type ClientAuthState } from "@/hooks/use-auth-session";
 import { getInvoiceById } from "@/services/orders";
+import { isClosedOrderStatus } from "@/features/buyer-orders/lib/order-return-state";
 import type { Invoice } from "@/types/order";
 
 type LoadState =
@@ -38,7 +39,7 @@ function OrderConfirmation({
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [retryCount, setRetryCount] = useState(0);
   const closedHeadingRef = useRef<HTMLHeadingElement>(null);
-  const isClosed = state.status === "success" && state.order.status === "cancelled";
+  const isClosed = state.status === "success" && isClosedOrderStatus(state.order.status);
 
   useEffect(() => {
     if (!isClosed) return;
@@ -178,7 +179,7 @@ function OrderConfirmation({
 
   const { order } = state;
   const orderHref = `/account/orders/${order.id}`;
-  if (order.status === "cancelled") {
+  if (isClosed) {
     return (
       <OrderState headingRef={closedHeadingRef} title="Order closed" description="This order is no longer active. View the order for its latest details.">
         <Button asChild className="h-12 rounded-xl bg-zinc-950 px-6 font-bold text-white hover:bg-zinc-800">
@@ -218,7 +219,7 @@ function OrderConfirmation({
                 <div className="flex justify-between text-sm font-semibold text-zinc-600"><span>Delivery fee</span><span>{formatCurrency(order.shippingFee!)}</span></div>
                 <div className="mt-2 flex justify-between text-base font-black text-zinc-950"><span>Order total</span><span>{formatCurrency(order.total!)}</span></div>
                 {typeof order.cashDueOnDelivery === "number" ? (
-                  <div className="mt-2 flex justify-between text-sm font-bold text-[#009E49]"><span>Cash due on delivery</span><span>{formatCurrency(order.cashDueOnDelivery)}</span></div>
+                  <div className="mt-2 flex justify-between text-sm font-bold text-[#007d3a]"><span>Cash due on delivery</span><span>{formatCurrency(order.cashDueOnDelivery)}</span></div>
                 ) : null}
               </div>
             )}
@@ -226,7 +227,7 @@ function OrderConfirmation({
 
           <p className="mt-5 text-sm font-medium leading-6 text-zinc-600">Check your order for the latest delivery updates.</p>
           <div className="mt-6 grid gap-3 sm:grid-cols-2">
-            <Button asChild className="h-12 w-full rounded-xl bg-[#009E49] px-6 font-bold text-white hover:bg-[#00853d]">
+            <Button asChild className="h-12 w-full rounded-xl bg-[#00853d] px-6 font-bold text-white hover:bg-[#007d3a] focus-visible:ring-[#00853d]">
               <Link href={orderHref}>View order</Link>
             </Button>
             <Button asChild variant="outline" className="h-12 w-full rounded-xl border-zinc-200 px-6 font-bold">
