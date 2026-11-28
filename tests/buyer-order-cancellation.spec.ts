@@ -18,6 +18,8 @@ const FRONTEND_ORIGIN = `http://127.0.0.1:${FRONTEND_PORT}`;
 const BACKEND_ORIGIN = `http://127.0.0.1:${BACKEND_PORT}`;
 const runBrowserSuite = Boolean(process.env.BUYER_CANCEL_BASE_URL);
 
+test.use({ channel: "chrome" });
+
 function makeBackendOrder(overrides: Omit<Partial<BackendOrder>, "buyerActions"> & { buyerActions?: unknown } = {}): Record<string, unknown> {
   return {
     id: "ord-1",
@@ -488,7 +490,7 @@ test.describe("buyer order cancellation fixture lifecycle", () => {
 test.describe("buyer order cancellation browser acceptance", () => {
   test.skip(!runBrowserSuite, "BUYER_CANCEL_BASE_URL is required for installed-Chrome acceptance.");
   test.describe.configure({ mode: "serial", timeout: 120_000 });
-  test.use({ serviceWorkers: "block", channel: "chrome" });
+  test.use({ serviceWorkers: "block" });
   test.beforeEach(async ({ context }) => {
     await containAuditNetwork(context, [FRONTEND_ORIGIN]);
   });
@@ -828,6 +830,7 @@ test.describe("buyer order cancellation browser acceptance", () => {
 
       await page.screenshot({
         path: path.resolve(`output/playwright/buyer-order-cancel/dialog-${viewport.width}x${viewport.height}.png`),
+        animations: "disabled",
         fullPage: false,
       });
 
