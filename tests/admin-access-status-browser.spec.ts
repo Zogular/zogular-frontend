@@ -88,6 +88,7 @@ async function handleFixture(req: IncomingMessage, res: ServerResponse) {
     const contact = access.contact;
     const write = req.method === "PATCH";
     const previousUpdatedAt = contact.updatedAt;
+    let changed = false;
     if (write) {
       let raw = "";
       for await (const chunk of req) raw += chunk;
@@ -98,19 +99,26 @@ async function handleFixture(req: IncomingMessage, res: ServerResponse) {
         if (body.expectedUpdatedAt !== contact.updatedAt || body.expectedRevision !== contact.revision) {
           return send(res, 409, { status: "fail", message: "Review changed." });
         }
-        contact.transactions++; contact.revision = (contact.revision ?? 0) + 1;
-        contact.effect = body.effect; contact.allowed = body.effect !== "DENY";
-        contact.updatedAt = new Date(Date.parse(contact.updatedAt) + 1).toISOString();
+        changed = body.effect !== contact.effect;
+        if (changed) {
+          contact.transactions++;
+          contact.revision = (contact.revision ?? 0) + 1;
+          contact.effect = body.effect;
+          contact.allowed = body.effect !== "DENY";
+          contact.updatedAt = new Date(Date.parse(contact.updatedAt) + 1).toISOString();
+        }
       }
     } else if (req.method === "GET") contact.reads.push(contactTarget);
     else return send(res, 405, {});
     const status = write ? contact.writeStatus : contact.status;
     const result = { status: "success", data: { policy: { userId: contact.wrongSubject ? "wrong" : contactTarget,
       role: "TECH_ADMIN",
-      updatedAt: write && contact.invalidAck === "timestamp" ? previousUpdatedAt : contact.updatedAt,
+      updatedAt: write && contact.invalidAck === "timestamp"
+        ? new Date(Date.parse(previousUpdatedAt) - 1).toISOString() : contact.updatedAt,
       revision: write && contact.invalidAck === "revision" ? 3 : contact.revision,
       effect: contact.effect, allowed: contact.allowed, canWrite: contact.canWrite,
-      ...(contact.extra ? { privateDiagnostic: "internal-fixture-detail" } : {}) }, ...(write ? { changed: contact.invalidAck !== "flag" } : {}) } };
+      ...(contact.extra ? { privateDiagnostic: "internal-fixture-detail" } : {}) },
+      ...(write ? { changed: contact.invalidAck === "flag" ? !changed : changed } : {}) } };
     await contact.hold;
     return send(res, status, status === 200 ? result : {status: "fail", message: "internal-fixture-detail"});
   }
@@ -295,6 +303,39 @@ test("contact policy: a second decision uses the saved account version", async (
   expect(access.contact.writes).toHaveLength(2);
   expect(access.contact.writes[1].body).toMatchObject({ expectedUpdatedAt: savedVersion, expectedRevision: 1, effect: "INHERIT" });
   expect(access.contact.revision).toBe(2);
+});
+
+test("contact policy: an unchanged decision through the proxy retains both versions", async ({ page }) => {
+  Object.assign(access.contact, { effect: "DENY", allowed: false, revision: 7 });
+  await openAdmin(page);
+  const panel = contactPanel(page);
+  await expect(panel).toContainText("Effective access: Denied");
+  await panel.getByRole("textbox").fill(reason);
+  await expect(panel.getByRole("button", { name: "Review change" })).toBeDisabled();
+  expect(access.contact.writes).toHaveLength(0);
+
+  const current: ContactPolicy = { userId: subjectId, role: "TECH_ADMIN", updatedAt: createdAt, revision: 7,
+    effect: "DENY", allowed: false, canWrite: true };
+  const body = { expectedActorId: actorId, expectedRole: current.role, expectedUpdatedAt: current.updatedAt,
+    expectedRevision: current.revision, effect: current.effect, reason };
+  const result = await page.evaluate(async (input) => {
+    const csrf = await fetch("/api/backend/auth/csrf-token", { cache: "no-store", redirect: "error" });
+    const csrfPayload = await csrf.json() as { data?: { csrfToken?: unknown } };
+    const token = csrfPayload.data?.csrfToken;
+    if (!csrf.ok || typeof token !== "string" || !token) throw new Error("Missing fixture CSRF token");
+    const response = await fetch(input.path, {
+      method: "PATCH", redirect: "error",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": token },
+      body: JSON.stringify(input.body),
+    });
+    return { status: response.status, payload: await response.json() as unknown };
+  }, { body, path: `/api/backend/admin/users/${subjectId}/seller-contact-permission` });
+
+  expect(result.status).toBe(200);
+  expect(confirmContactPolicy(current, current.effect, result.payload)).toEqual(current);
+  expect(access.contact.writes).toHaveLength(1);
+  expect(access.contact.writes[0].csrf).toBe(csrfToken);
+  expect(access.contact).toMatchObject({ updatedAt: createdAt, revision: 7, transactions: 0 });
 });
 
 test("contact policy: unrelated admin role has no contact toggle", async ({ page }) => {
