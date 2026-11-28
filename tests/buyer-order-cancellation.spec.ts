@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { expect, test, type Page } from "@playwright/test";
 import { ApiError, resetApiClientSecurityStateForTests } from "@/services/api";
 import { storeAuthSession, clearStoredAuthSession } from "@/services/auth-session";
@@ -338,32 +341,159 @@ async function checkPort(port: number): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const tester = net.createServer();
     tester.once("error", reject);
-    tester.once("listening", () => tester.close(() => resolve()));
-    tester.listen(port, "127.0.0.1");
+    tester.once("listening", () => tester.close((error) => error ? reject(error) : resolve()));
+    tester.listen({ port, host: "127.0.0.1", exclusive: true });
   });
 }
 
-async function waitForServer(url: string): Promise<void> {
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url);
-      if (response.status < 500) return;
-    } catch {
-      // Wait for Next server startup
+type FrontendStartup = Pick<ChildProcess, "stdout" | "exitCode" | "signalCode"> & {
+  once(event: "error" | "close", listener: () => void): unknown;
+  off(event: "error" | "close", listener: () => void): unknown;
+};
+
+async function waitForServer(
+  url: string,
+  child: FrontendStartup,
+  timeoutMs = 45_000,
+): Promise<void> {
+  if (!child.stdout) throw new Error("Missing buyer fixture frontend startup stream.");
+  const deadline = Date.now() + timeoutMs;
+  let listening = false;
+  let failed = false;
+  let tail = "";
+  const stopped = () => { failed = true; };
+  const alive = () => !failed && child.exitCode === null && child.signalCode === null;
+  const onOutput = (chunk: string) => {
+    if (listening) return;
+    const message = tail + chunk;
+    // The installed production CLI emits this banner after its own listener binds.
+    listening = /(?:^|\n)[^\r\n]{0,12}Ready in \d/.test(stripVTControlCharacters(message));
+    tail = listening ? "" : message.slice(-256);
+  };
+  child.once("error", stopped);
+  child.once("close", stopped);
+  child.stdout.setEncoding("utf8").on("data", onOutput);
+  try {
+    while (Date.now() < deadline && alive()) {
+      if (listening) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(Math.min(1000, remaining)) }).catch(() => null);
+        const htmlReady = response?.status === 200 && response.headers.get("content-type")?.startsWith("text/html");
+        await response?.body?.cancel();
+        if (htmlReady && alive()) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
     }
-    await new Promise((r) => setTimeout(r, 250));
+    throw new Error("Owned buyer fixture frontend did not become ready.");
+  } finally {
+    child.off("error", stopped);
+    child.off("close", stopped);
+    child.stdout.off("data", onOutput);
   }
-  throw new Error(`Timed out waiting for ${url}`);
 }
+
+async function closesWithin(closed: Promise<void>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      closed.then(() => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopFrontend(
+  child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode" | "kill">,
+  closed: Promise<void>,
+  timeoutMs = 3000,
+): Promise<void> {
+  const isRunning = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+  if (isRunning()) child.kill("SIGTERM");
+  if (await closesWithin(closed, timeoutMs)) return;
+  if (isRunning()) child.kill("SIGKILL");
+  if (!await closesWithin(closed, timeoutMs)) throw new Error("Buyer fixture frontend close was not observed.");
+}
+
+test.describe("buyer order cancellation fixture lifecycle", () => {
+  test("waits for close, escalates an unclosed child, and fails if closure cannot be proved", async () => {
+    for (const closure of ["SIGTERM", "SIGKILL", null] as const) {
+      let resolveClose!: () => void;
+      const closed = new Promise<void>((resolve) => { resolveClose = resolve; });
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      const child = {
+        pid: 1,
+        exitCode: null,
+        signalCode: null,
+        kill(signal?: NodeJS.Signals | number) {
+          signals.push(signal);
+          if (signal === closure) resolveClose();
+          return true;
+        },
+      };
+      const stopping = stopFrontend(child, closed, 15);
+      if (!closure) await expect(stopping).rejects.toThrow("frontend close was not observed");
+      else await stopping;
+      expect(signals).toEqual(closure === "SIGTERM" ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"]);
+    }
+  });
+
+  test("fails the vacancy check without affecting an occupied loopback listener", async () => {
+    const fixture = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      fixture.once("error", reject);
+      fixture.listen({ port: 0, host: "127.0.0.1", exclusive: true }, resolve);
+    });
+    const address = fixture.address();
+    if (!address || typeof address === "string") throw new Error("Missing test listener port.");
+    try {
+      await expect(checkPort(address.port)).rejects.toMatchObject({ code: "EADDRINUSE" });
+      expect(fixture.listening).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => fixture.close((error) => error ? reject(error) : resolve()));
+    }
+    await checkPort(address.port);
+  });
+
+  test("does not admit another loopback listener before the owned child announces readiness", async () => {
+    let requests = 0;
+    const foreign = http.createServer((_req, res) => {
+      requests++;
+      res.writeHead(200, { "Content-Type": "text/html" }).end("<p>Unrelated fixture</p>");
+    });
+    await new Promise<void>((resolve, reject) => {
+      foreign.once("error", reject);
+      foreign.listen({ port: 0, host: "127.0.0.1", exclusive: true }, resolve);
+    });
+    const stdout = new PassThrough();
+    const child = Object.assign(new EventEmitter(), { stdout, exitCode: null, signalCode: null });
+    try {
+      const address = foreign.address();
+      if (!address || typeof address === "string") throw new Error("Missing test listener port.");
+      const pending = waitForServer(`http://127.0.0.1:${address.port}/auth/login`, child, 30);
+      child.emit("close");
+      await expect(pending).rejects.toThrow("Owned buyer fixture frontend did not become ready");
+      expect(requests).toBe(0);
+      expect(foreign.listening).toBe(true);
+    } finally {
+      stdout.destroy();
+      await new Promise<void>((resolve, reject) => foreign.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+});
 
 test.describe("buyer order cancellation browser acceptance", () => {
   test.skip(!runBrowserSuite, "BUYER_CANCEL_BASE_URL is required for installed-Chrome acceptance.");
   test.describe.configure({ mode: "serial", timeout: 120_000 });
-  test.use({ serviceWorkers: "block" });
+  test.use({ serviceWorkers: "block", channel: "chrome" });
 
   let backendServer: http.Server | null = null;
   let frontendProcess: ChildProcess | null = null;
+  let frontendClosed: Promise<void> | null = null;
+  let portsPrechecked = false;
+  const heldResponses = new Set<http.ServerResponse>();
 
   let ordersById: Record<string, Record<string, unknown>> = {};
   let cancelOutcome:
@@ -405,6 +535,7 @@ test.describe("buyer order cancellation browser acceptance", () => {
     resetFixtureState();
     await checkPort(FRONTEND_PORT);
     await checkPort(BACKEND_PORT);
+    portsPrechecked = true;
 
     backendServer = http.createServer((req, res) => {
       const url = new URL(req.url ?? "/", BACKEND_ORIGIN);
@@ -518,6 +649,8 @@ test.describe("buyer order cancellation browser acceptance", () => {
         };
 
         if (cancelOutcome === "delayed-success") {
+          heldResponses.add(res);
+          res.once("close", () => heldResponses.delete(res));
           releaseDelayedCancel = completeSuccess;
           return;
         }
@@ -602,7 +735,14 @@ test.describe("buyer order cancellation browser acceptance", () => {
       res.writeHead(404).end(JSON.stringify({ status: "fail", message: `Unhandled fixture route: ${url.pathname}` }));
     });
 
-    await new Promise<void>((resolve) => backendServer!.listen(BACKEND_PORT, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      const server = backendServer!;
+      server.once("error", reject);
+      server.listen({ port: BACKEND_PORT, host: "127.0.0.1", exclusive: true }, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
 
     const nextBin = path.resolve("node_modules/next/dist/bin/next");
     frontendProcess = spawn(
@@ -615,22 +755,33 @@ test.describe("buyer order cancellation browser acceptance", () => {
           INTERNAL_BACKEND_URL: `${BACKEND_ORIGIN}/api/v1`,
           NEXT_PUBLIC_API_URL: `${BACKEND_ORIGIN}/api/v1`,
         },
-        stdio: "ignore",
+        stdio: ["ignore", "pipe", "ignore"],
       },
     );
-
-    await waitForServer(`${FRONTEND_ORIGIN}/auth/login`);
+    const child = frontendProcess;
+    frontendClosed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    await waitForServer(`${FRONTEND_ORIGIN}/auth/login`, child);
   });
 
   test.afterAll(async () => {
-    if (frontendProcess && !frontendProcess.killed) {
-      frontendProcess.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 500));
-      if (!frontendProcess.killed) frontendProcess.kill("SIGKILL");
+    releaseDelayedCancel = null;
+    for (const response of heldResponses) response.destroy();
+    const closures: Promise<void>[] = [];
+    if (frontendProcess && frontendClosed) closures.push(stopFrontend(frontendProcess, frontendClosed));
+    if (backendServer?.listening) {
+      const server = backendServer;
+      const closed = new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      server.closeAllConnections();
+      closures.push(closesWithin(closed, 3000).then((ok) => {
+        if (!ok) throw new Error("Buyer fixture API close was not observed.");
+      }));
     }
-    if (backendServer) {
-      await new Promise<void>((resolve) => backendServer!.close(() => resolve()));
+    const results = await Promise.allSettled(closures);
+    if (portsPrechecked) {
+      results.push(...await Promise.allSettled([checkPort(FRONTEND_PORT), checkPort(BACKEND_PORT)]));
     }
+    const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length) throw new AggregateError(failures, "Buyer cancellation fixture teardown was not verified.");
   });
 
   async function signInAsBuyer(page: Page, nextPath = "/account/orders/ord-1") {
