@@ -249,6 +249,54 @@ test("proxy uses incoming CSRF pair without duplicate bootstrap and forwards the
   }
 });
 
+test("checkout order proxy enforces the backend cache policy only on the order POST", async () => {
+  for (const [method, path, handler, upstreamCache, expectedCache, status] of [
+    ["POST", ["orders"], proxyPost, "private, no-store", "private, no-store", 201],
+    ["POST", ["OrDeRs"], proxyPost, "public, max-age=60", "private, no-store", 409],
+    ["POST", ["orders"], proxyPost, undefined, "private, no-store", 401],
+    ["GET", ["orders"], proxyGet, "private, no-store", null, 200],
+    ["POST", ["orders", "quote"], proxyPost, "private, no-store", null, 200],
+  ] as const) {
+    const payload = { status: status < 400 ? "success" : "fail" };
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname).toBe("/api/v1/" + path.join("/"));
+      expect(init.cache).toBe("no-store");
+      expect(new Headers(init.headers).has("X-Unrelated")).toBe(false);
+      return jsonResponse(payload, status, upstreamCache ? { "Cache-Control": upstreamCache } : {});
+    });
+    try {
+      const request = new Request("http://frontend.test/api/backend/" + path.join("/"), {
+        method,
+        headers: { Cookie: "_csrf=incoming-csrf", "X-CSRF-Token": "incoming-csrf" },
+      });
+      request.headers.set("X-Unrelated", "not allowlisted");
+      const response = await handler(request, { params: Promise.resolve({ path: [...path] }) });
+      expect(fetchMock.calls).toHaveLength(1);
+      expect(response.headers.get("Cache-Control")).toBe(expectedCache);
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual(payload);
+    } finally {
+      fetchMock.restore();
+    }
+  }
+});
+
+test("checkout order proxy marks failed CSRF preparation no-store without sending the order", async () => {
+  const fetchMock = installFetchMock(() => jsonResponse({ status: "fail" }, 503));
+  try {
+    const response = await proxyPost(
+      new Request("http://frontend.test/api/backend/orders", { method: "POST" }),
+      { params: Promise.resolve({ path: ["orders"] }) },
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(fetchMock.calls.map(({ url, method }) => `${method} ${new URL(url).pathname}`))
+      .toEqual(["GET /api/v1/auth/csrf-token"]);
+  } finally {
+    fetchMock.restore();
+  }
+});
+
 const supportReplyPath = ["admin", "support", "tickets", "ticket-1", "messages"];
 const supportReplyAlias = ["AdMiN", "SuPpOrT", "TiCkEtS", "Ticket-Ab%2F9", "MeSsAgEs"];
 
@@ -463,5 +511,4 @@ test("auth CSRF hardening stays in the approved files and direct-backend mode is
   expect(apiSource).toContain("csrfTokenPromise = null;");
   expect(proxySource).toContain("CSRF_PREPARE_ERROR_RESPONSE");
   expect(proxySource).toContain("hasUsableIncomingCsrf(request, requestCookie)");
-  expect(proxySource).toContain("return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });");
 });

@@ -34,6 +34,7 @@ const PUBLIC_AUTH_PATHS = new Set([
 
 const AUTH_COOKIE_NAMES = ["accessToken", "refreshToken"];
 const ADMIN_BACKEND_PATH_PREFIX = "admin/";
+const CHECKOUT_ORDER_CACHE_CONTROL = "private, no-store";
 
 type RouteContext = {
   params: Promise<{ path?: string[] }>;
@@ -190,6 +191,8 @@ async function handler(request: Request, context: RouteContext) {
   const method = request.method.toUpperCase();
   const headers = copyRequestHeaders(request);
   const rawCookie = request.headers.get("cookie");
+  // The fetch cache option does not set a cache policy on the browser-facing response.
+  const isCheckoutOrderPost = method === "POST" && path.length === 1 && /^orders$/i.test(path[0]);
 
   // Determine whether this is a public auth endpoint
   const routePath = path.join("/");
@@ -225,7 +228,10 @@ async function handler(request: Request, context: RouteContext) {
       }
 
       if (!csrfHeaders) {
-        return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });
+        return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, {
+          status: 503,
+          ...(isCheckoutOrderPost && { headers: { "Cache-Control": CHECKOUT_ORDER_CACHE_CONTROL } }),
+        });
       }
 
       headers.set("X-CSRF-Token", csrfHeaders.token);
@@ -260,10 +266,12 @@ async function handler(request: Request, context: RouteContext) {
     );
   }
 
+  const responseHeaders = buildResponseHeaders(backendResponse);
+  if (isCheckoutOrderPost) responseHeaders.set("Cache-Control", CHECKOUT_ORDER_CACHE_CONTROL);
   return new NextResponse(backendResponse.body, {
     status: backendResponse.status,
     statusText: backendResponse.statusText,
-    headers: buildResponseHeaders(backendResponse),
+    headers: responseHeaders,
   });
 }
 
