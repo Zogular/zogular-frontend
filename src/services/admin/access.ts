@@ -30,7 +30,7 @@ export type AdminUserRecord = z.infer<typeof adminUserSchema>;
 export type AdminAccessStatus = z.infer<typeof statusRecordSchema>;
 export const adminAccessReasonSchema = z.string().trim().min(10).max(500);
 
-const contactRole = z.enum(["TECH_ADMIN", "EXECUTIVE", "OPERATIONS", "ADMIN"]);
+const contactRole = z.literal("TECH_ADMIN");
 const effect = z.enum(["INHERIT", "ALLOW", "DENY"]);
 const version = {
   expectedRole: contactRole,
@@ -60,13 +60,16 @@ export function confirmContactPolicy(current: ContactPolicy, next: ContactPolicy
   const { policy: result, changed } = parsed.data.data;
   const expectedChange = current.effect !== next;
   const expectedRevision = expectedChange ? (current.revision ?? 0) + 1 : current.revision;
-  if (result.userId !== current.userId || result.role !== current.role || result.updatedAt !== current.updatedAt ||
+  const currentTimestamp = Date.parse(current.updatedAt);
+  const resultTimestamp = Date.parse(result.updatedAt);
+  const versionMatches = expectedChange ? resultTimestamp > currentTimestamp : resultTimestamp === currentTimestamp;
+  if (result.userId !== current.userId || result.role !== current.role || !versionMatches ||
       result.effect !== next || changed !== expectedChange || result.revision !== expectedRevision) throw invalid();
   return result;
 }
 
 export const adminAccessApi = {
-  async fetchAdmins(signal: AbortSignal, includeContactTargets = false): Promise<AdminUserRecord[]> {
+  async fetchAdmins(signal: AbortSignal): Promise<AdminUserRecord[]> {
     const response = await apiClient<unknown>("/admin/users", {
       method: "GET",
       query: { limit: 100 },
@@ -78,7 +81,7 @@ export const adminAccessApi = {
     if (!result.success) throw new ApiError("Admin directory could not be confirmed.", 502);
 
     return result.data.data.users.filter((user) =>
-      ["SUPER_ADMIN", "TECH_ADMIN", "EXECUTIVE", "OPERATIONS"].includes(user.role) || (includeContactTargets && user.role === "ADMIN"),
+      ["SUPER_ADMIN", "TECH_ADMIN", "EXECUTIVE", "OPERATIONS"].includes(user.role),
     );
   },
   async readContactPolicy(id: string, role: ContactRole, signal: AbortSignal) {

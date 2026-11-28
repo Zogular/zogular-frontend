@@ -77,7 +77,7 @@ function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorI
     listRequest.current = controller;
 
     try {
-      const result = await adminAccessApi.fetchAdmins(controller.signal, canManageContact);
+      const result = await adminAccessApi.fetchAdmins(controller.signal);
       if (controller.signal.aborted) return;
       setAdmins(result);
       setSelectedAdminId((current) => result.some((admin) => admin.id === current) ? current : null);
@@ -100,7 +100,7 @@ function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorI
         setLoading(false);
       }
     }
-  }, [canManageContact]);
+  }, []);
 
   useEffect(() => {
     void fetchAdminsList();
