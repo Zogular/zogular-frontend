@@ -4,10 +4,12 @@ import type { StoreSettings } from "@/services/settings";
 export function BusinessInfoForm({
   settings,
   disabled = false,
+  showContactReference = true,
   updateSetting,
 }: {
   settings: StoreSettings;
   disabled?: boolean;
+  showContactReference?: boolean;
   updateSetting: <K extends keyof StoreSettings, F extends keyof StoreSettings[K]>(
     section: K,
     field: F,
@@ -18,9 +20,9 @@ export function BusinessInfoForm({
     <div className="animate-in fade-in slide-in-from-right-4 duration-300 space-y-6">
       <div className="rounded-3xl border border-zinc-200/80 bg-white p-5 shadow-sm md:p-7">
         <div className="mb-5 space-y-1">
-          <h2 className="text-sm font-black uppercase tracking-wider text-zinc-900">Business & Contact Reference</h2>
+          <h2 className="text-sm font-black uppercase tracking-wider text-zinc-900">Business Reference</h2>
           <p className="text-xs font-medium text-zinc-500">
-            These details are read-only for now. Editing will become available in a future update.
+            These details are read-only.
           </p>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -34,7 +36,7 @@ export function BusinessInfoForm({
               disabled={disabled}
             />
           </div>
-          <div className="space-y-1.5">
+          {showContactReference && <div className="space-y-1.5">
             <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">Support Email</label>
             <Input
               placeholder="support@store.com"
@@ -44,8 +46,8 @@ export function BusinessInfoForm({
               className="h-11 rounded-xl bg-zinc-50 text-sm font-medium shadow-inner focus-visible:ring-[#009E49]"
               disabled={disabled}
             />
-          </div>
-          <div className="space-y-1.5">
+          </div>}
+          {showContactReference && <div className="space-y-1.5">
             <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">Business Phone</label>
             <Input
               type="tel"
@@ -54,7 +56,7 @@ export function BusinessInfoForm({
               className="h-11 rounded-xl bg-zinc-50 text-sm font-medium shadow-inner focus-visible:ring-[#009E49]"
               disabled={disabled}
             />
-          </div>
+          </div>}
           <div className="space-y-1.5">
             <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">Tax ID / TPIN (Optional)</label>
             <Input

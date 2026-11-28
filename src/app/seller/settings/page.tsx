@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useState, useSyncExternalStore } from "react";
 import {
   Store,
   Briefcase,
@@ -19,11 +20,17 @@ import {
 import { useSellerSettings, type TabType } from "@/features/seller-settings/hooks/useSellerSettings";
 import { StoreProfileForm } from "@/features/seller-settings/components/StoreProfileForm";
 import { BusinessInfoForm } from "@/features/seller-settings/components/BusinessInfoForm";
+import { SellerContactRequests } from "@/features/seller-settings/components/SellerContactRequests";
 import { FulfillmentSettings } from "@/features/seller-settings/components/FulfillmentSettings";
 import { OperationsSettings } from "@/features/seller-settings/components/OperationsSettings";
 import { SELLER_SETTINGS_BACKEND_PENDING_NOTICE } from "@/services/settings";
+import { useSellerApplication } from "@/components/seller/SellerApplicationContext";
+import { getAuthSessionSnapshot, subscribeToAuthSession } from "@/services/auth-session";
 
 export default function SellerSettingsPage() {
+  const { application, status } = useSellerApplication();
+  const session = useSyncExternalStore(subscribeToAuthSession, getAuthSessionSnapshot, () => "");
+  const [contactVisited, setContactVisited] = useState(false);
   const {
     settings,
     isWritePending,
@@ -65,6 +72,8 @@ export default function SellerSettingsPage() {
     );
   }
 
+  const contactScope = status === "APPROVED" && application && session ? `${application.id}:${session}` : null;
+
   return (
     <div className="mx-auto max-w-300 animate-in space-y-6 fade-in slide-in-from-bottom-4 duration-500 min-w-0 pb-24 md:pb-12 h-full flex flex-col">
       {/* 1. HEADER */}
@@ -74,7 +83,7 @@ export default function SellerSettingsPage() {
             <h1 className="text-2xl font-black tracking-tight text-zinc-900 md:text-3xl">Store Profile & Settings</h1>
           </div>
           <p className="mt-1 text-sm font-medium text-zinc-500">
-            Review your current store information. Editing and publishing changes are not available yet.
+            Review your current store information and business contact requests.
           </p>
         </div>
         <Button
@@ -82,12 +91,12 @@ export default function SellerSettingsPage() {
           className="h-11 w-full rounded-xl bg-zinc-900 px-6 font-bold text-white shadow-md hover:bg-zinc-800 md:w-auto transition-all active:scale-95"
         >
           <LockKeyhole className="mr-2 h-4 w-4" />
-          {isWritePending ? "Read-only for now" : "Save unavailable"}
+          General settings are read-only
         </Button>
       </div>
 
       <FeaturePendingNotice
-        title="Settings are read-only for now"
+        title="General settings are read-only"
         description={SELLER_SETTINGS_BACKEND_PENDING_NOTICE}
       />
 
@@ -103,7 +112,10 @@ export default function SellerSettingsPage() {
             ].map((tab) => (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id as TabType)}
+                onClick={() => {
+                  setActiveTab(tab.id as TabType);
+                  if (tab.id === "business") setContactVisited(true);
+                }}
                 className={cn(
                   "flex items-center gap-3 whitespace-nowrap rounded-xl px-4 py-3 text-sm font-bold transition-all",
                   activeTab === tab.id ? "bg-zinc-900 text-white shadow-md" : "bg-transparent text-zinc-600 hover:bg-zinc-100",
@@ -144,7 +156,7 @@ export default function SellerSettingsPage() {
         </div>
 
         {/* 3. SETTINGS FORMS */}
-        <form className="flex-1 min-w-0 w-full space-y-6">
+        <div className="flex-1 min-w-0 w-full space-y-6">
           {activeTab === "profile" && (
             <StoreProfileForm
               settings={settings}
@@ -155,8 +167,17 @@ export default function SellerSettingsPage() {
             />
           )}
 
+          {contactVisited && contactScope && (
+            <div hidden={activeTab !== "business"}>
+              <SellerContactRequests key={contactScope} session={session} reference={{
+                email: settings.business.supportEmail,
+                phone: settings.business.phone,
+              }} />
+            </div>
+          )}
+
           {activeTab === "business" && (
-            <BusinessInfoForm settings={settings} disabled={isWritePending} updateSetting={updateSetting} />
+            <BusinessInfoForm settings={settings} disabled={isWritePending} updateSetting={updateSetting} showContactReference={!contactScope} />
           )}
 
           {activeTab === "fulfillment" && (
@@ -166,7 +187,7 @@ export default function SellerSettingsPage() {
           {activeTab === "operations" && (
             <OperationsSettings settings={settings} disabled={isWritePending} updateSetting={updateSetting} />
           )}
-        </form>
+        </div>
       </div>
     </div>
   );

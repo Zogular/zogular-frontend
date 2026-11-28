@@ -340,6 +340,31 @@ test("proxy leaves redirect behavior unchanged outside the exact Support reply P
 const vendorRevisionPath = ["vendor", "products", "product-fixture", "listing-revisions"];
 const adminRevisionPath = ["admin", ...vendorRevisionPath.slice(1)];
 
+test("only the seller contact submission refuses redirect replay at this endpoint", async () => {
+  const path = ["VeNdOr", "settings", "me", "business-contact-requests"];
+  const fetchMock = installFetchMock((_url, init) => {
+    if (init.method === "GET") {
+      expect(init.redirect).toBeUndefined();
+      return jsonResponse({ status: "success" });
+    }
+    expect(init.redirect).toBe("error");
+    throw new TypeError("private fixture diagnostic");
+  });
+  try {
+    const result = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+    expect(result.status).toBe(502);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(await result.json()).toEqual({
+      status: "fail", message: "We could not confirm whether your contact request was submitted.",
+    });
+    const read = await proxyGet(supportProxyRequest("GET", path), { params: Promise.resolve({ path }) });
+    expect(read.status).toBe(200);
+    expect(fetchMock.calls.map(({ method }) => method)).toEqual(["POST", "GET"]);
+  } finally {
+    fetchMock.restore();
+  }
+});
+
 test("proxy configures listing revision writes without redirects and preserves upstream status and CSRF", async () => {
   const scope = [
     ["POST", vendorRevisionPath, proxyPost, 201],

@@ -165,6 +165,11 @@ function isSupportReplyPost(method: string, path: string[]): boolean {
     isOpaqueSegment(ticketId);
 }
 
+function isSellerContactRequestPost(method: string, path: string[]): boolean {
+  return method === "POST" && path.length === 4 &&
+    path.join("/").toLowerCase() === "vendor/settings/me/business-contact-requests";
+}
+
 function isListingRevisionWrite(method: string, path: string[]): boolean {
   const [area, resource, productId, revisions, action, target, suffix] = path;
   if (!/^products$/i.test(resource) || !/^listing-revisions$/i.test(revisions) || !isOpaqueSegment(productId)) {
@@ -240,7 +245,8 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const sellerContactRequest = isSellerContactRequestPost(method, path);
+  const rejectRedirect = supportReply || listingRevisionWrite || sellerContactRequest;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -252,6 +258,12 @@ async function handler(request: Request, context: RouteContext) {
     });
   } catch (error) {
     if (!rejectRedirect) throw error;
+    if (sellerContactRequest) {
+      return NextResponse.json(
+        { status: "fail", message: "We could not confirm whether your contact request was submitted." },
+        { status: 502, headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
     return NextResponse.json(
       { status: "fail", message: supportReply
         ? "We could not confirm whether your reply was sent."

@@ -38,7 +38,7 @@ export type OperationalSettings = StoreSettings["operations"];
 export type SeoSettings = StoreSettings["seo"];
 
 export const SELLER_SETTINGS_BACKEND_PENDING_NOTICE =
-  "You can review your current store information, but editing and saving changes are not available yet.";
+  "Store profile, fulfillment, and operations details are currently read-only.";
 
 export const settingsApi = {
   async fetchSettings(): Promise<StoreSettings> {
