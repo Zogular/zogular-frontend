@@ -178,6 +178,21 @@ test.describe("buyer order cancellation contract & transport", () => {
     expect(second.canCancel).toBe(false);
   });
 
+  test("closed orders retain distinct statuses and reject a contradictory cancellation grant", async () => {
+    installBrowserGlobals();
+    resetApiClientSecurityStateForTests();
+
+    for (const [rawStatus, status] of [["CANCELLED", "cancelled"], ["REFUNDED", "refunded"]] as const) {
+      globalThis.fetch = async () => jsonResponse({
+        status: "success",
+        data: { order: makeBackendOrder({ status: rawStatus, buyerActions: { canCancel: true } }) },
+      });
+
+      const invoice = await getInvoiceById("ord-1");
+      expect(invoice).toMatchObject({ status, rawStatus, canCancel: false });
+    }
+  });
+
   test("cancelBuyerOrder sends one CSRF-protected POST and rejects mismatched ID, active status, or canCancel=true", async () => {
     installBrowserGlobals();
     resetApiClientSecurityStateForTests();
@@ -753,7 +768,7 @@ test.describe("buyer order cancellation browser acceptance", () => {
     await page.getByRole("button", { name: "Cancel order" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Confirm cancellation" }).click();
     await expect(page.getByText("This order is marked as refunded.")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Order Refunded" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Order marked refunded", exact: true })).toBeVisible();
 
     // Ambiguous 500 -> still PENDING -> locks retransmission + Check order status GET-only
     resetFixtureState();

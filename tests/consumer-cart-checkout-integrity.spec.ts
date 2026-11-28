@@ -1,6 +1,7 @@
-import { expect, test, type Page, type Request } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
+import { createServer } from "node:http";
 import {
   CartContractError,
   parseBackendCartResponse,
@@ -355,6 +356,7 @@ function seedOwnedCart(ownerId: string, item: CartItem = cartItem) {
     itemCount: 0,
     totalAmount: 0,
     ownerId: null,
+    hasHydrated: true,
     identityResolved: true,
     checkoutOutcomeOwnerId: null,
     pendingDeletions: [],
@@ -467,6 +469,40 @@ function createCartBackendHarness(initialItems: CartItem[] = []) {
     getRemoteItems: () => remoteItems.map((item) => ({ ...item })),
   };
 }
+
+test("guest stock caps apply atomically across variants and preserve prior cart quantities", () => {
+  const previous = useCart.getState();
+  const { addItem, increaseQuantity, decreaseQuantity } = previous;
+  const line = { ...cartItem, quantity: 1, variant: "red" };
+  try {
+    useCart.setState({ items: [line], itemCount: 1, totalAmount: line.price, ownerId: null, identityResolved: true, hasHydrated: true });
+    for (const knownStock of [undefined, -1, 0.5, NaN, Infinity]) {
+      expect(addItem({ ...line, knownStock })).toBe("Check stock on product page");
+      increaseQuantity(line);
+      expect(useCart.getState().itemCount).toBe(1);
+    }
+    for (const quantity of [0, -1, 1.5, NaN, 100]) {
+      expect(addItem({ ...line, knownStock: 100, quantity })).toBeTruthy();
+    }
+    expect(addItem({ ...line, variant: "blue", knownStock: 3, quantity: 2 })).toBeUndefined();
+    expect(useCart.getState().items.map((row) => row.knownStock)).toEqual([3, 3]);
+    increaseQuantity(line);
+    expect(useCart.getState().totalAmount).toBe(3 * line.price);
+    expect(addItem({ ...line, knownStock: 0 })).toBe("Out of stock");
+    expect(useCart.getState().items.map((row) => row.knownStock)).toEqual([0, 0]);
+    decreaseQuantity({ ...line, variant: "blue" });
+    increaseQuantity(line);
+    expect(useCart.getState().itemCount).toBe(2);
+    for (const flags of [{ hasHydrated: false, identityResolved: true }, { hasHydrated: true, identityResolved: false }]) {
+      useCart.setState(flags);
+      expect(addItem({ ...line, knownStock: 10 })).toBe("Loading your cart");
+      expect(useCart.getState().items[0].knownStock).toBe(0);
+      expect(useCart.getState().itemCount).toBe(2);
+    }
+  } finally {
+    useCart.setState(previous, true);
+  }
+});
 
 test("rapid same-owner adds preserve every accepted product intent", async () => {
   seedOwnedCart("owner-a");
@@ -904,6 +940,54 @@ async function advanceMobileCheckoutToReview(page: Page) {
   if (await reviewOrder.isVisible()) await reviewOrder.click();
 }
 
+async function expectTextContrast(text: Locator) {
+  await expect(text).toBeVisible();
+  await expect.poll(() => text.evaluate((element) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const pixel = canvas.getContext("2d", { willReadFrequently: true });
+    if (!pixel) throw new Error("A browser color sample is required.");
+    const solidLayers: string[] = [];
+    const foreground = getComputedStyle(element).color;
+    let opacity = 1;
+    const paint = (color: string) => {
+      pixel.fillStyle = color;
+      pixel.fillRect(0, 0, 1, 1);
+    };
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.backgroundImage !== "none") throw new Error("Contrast fixture expects solid CSS background layers.");
+      opacity *= Number(style.opacity);
+      solidLayers.push(style.backgroundColor);
+      pixel.clearRect(0, 0, 1, 1);
+      paint(style.backgroundColor);
+      if (pixel.getImageData(0, 0, 1, 1).data[3] === 255 || style.backdropFilter !== "none") break;
+    }
+    const luminance = () => {
+      const [red, green, blue] = pixel.getImageData(0, 0, 1, 1).data;
+      const linear = (channel: number) => {
+        const value = channel / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue);
+    };
+    // A translucent drawer can sit over arbitrary content: bound its surface with both backdrop extremes.
+    const samples = ["#000", "#fff"].map((backdrop) => {
+      paint(backdrop);
+      for (const color of [...solidLayers].reverse()) paint(color);
+      const background = luminance();
+      pixel.globalAlpha = opacity;
+      paint(foreground);
+      pixel.globalAlpha = 1;
+      return { background, text: luminance() };
+    });
+    if ((samples[0].text - samples[0].background) * (samples[1].text - samples[1].background) <= 0) return 1;
+    return Math.min(...samples.map(({ background, text: foreground }) =>
+      (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05),
+    ));
+  }), { message: "Visible text must contrast at least 4.5:1 against its rendered surface." }).toBeGreaterThanOrEqual(4.5);
+}
+
 function isProtectedCheckoutRequest(request: Request): boolean {
   const url = new URL(request.url());
   return url.pathname.endsWith("/user/addresses")
@@ -914,6 +998,222 @@ function isProtectedCheckoutRequest(request: Request): boolean {
 }
 
 const baseUrl = process.env.CONSUMER_CART_CHECKOUT_BASE_URL;
+
+test.describe("guest stock route", () => {
+  const web = process.env.GUEST_STOCK_WEB_ORIGIN;
+  const api = process.env.GUEST_STOCK_API_ORIGIN;
+  test.skip(!web || !api, "Requires an isolated frontend built against the synthetic loopback API.");
+  test.use({ serviceWorkers: "block" });
+  test.describe.configure({ mode: "serial" });
+  const products = [
+    { id: "legacy", title: "Single listing", stock: null },
+    { id: "counted", title: "Counted listing", stock: 3 },
+  ].map((item) => ({ ...item, slug: item.id, isSold: false, price: 250, category: "HOME", images: ["/file.svg"] }));
+  const writes: string[] = [];
+  const fixture = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const route = url.pathname.replace(/^\/api\/v1/, "");
+    const product = products.find((item) => route === `/products/${item.slug}`);
+    const related = products.find((item) => route === `/products/${item.id}/related`);
+    if (req.method !== "GET") writes.push(req.method ?? "unknown");
+    const body = route === "/products" ? { results: products.length, data: { products }, pagination: { page: 1, pages: 1, total: products.length, limit: Number(url.searchParams.get("limit")) } }
+      : product ? { data: { product } } : related ? { results: 1, data: { products: products.filter((item) => item !== related) } }
+      : route === "/categories" ? { data: { categories: [] } } : null;
+    res.writeHead(req.method !== "GET" ? 405 : body ? 200 : 404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "success", ...body }));
+  });
+  test.beforeAll(async () => {
+    for (const origin of [web!, api!]) {
+      if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin) || Number(new URL(origin).port) < 1024 || new URL(origin).port === "3000") throw new Error("Private loopback origins required");
+    }
+    if (api === web) throw new Error("Distinct fixture ports required");
+    await new Promise<void>((resolve, reject) => fixture.once("error", reject).listen(Number(new URL(api!).port), "127.0.0.1", resolve));
+  });
+  test.afterAll(async () => {
+    if (fixture.listening) await new Promise<void>((resolve, reject) => fixture.close((err) => err ? reject(err) : resolve()));
+  });
+  for (const width of [320, 390, 1440]) {
+    test(`guest stock route at ${width}px`, async ({ page, context }, info) => {
+      await page.setViewportSize({ width, height: width === 320 ? 568 : width === 390 ? 844 : 900 });
+      await context.routeWebSocket("**/*", (ws) => ws.close());
+      await context.route("**/*", (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() !== "GET" && request.method() !== "HEAD") writes.push(request.method());
+        if (url.origin !== web) return route.abort();
+        if (!url.pathname.startsWith("/api/")) return route.continue();
+        return route.fulfill(url.pathname.endsWith("/categories") ? { json: { data: { categories: [] } } }
+          : { status: url.pathname.endsWith("/user/me") ? 401 : 404, json: {} });
+      });
+      const photo = async (name: string) => {
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await page.screenshot({ path: info.outputPath(`${width}-${name}.png`), animations: "disabled" });
+      };
+      await page.goto(`${web}/products`);
+      const cardAdd = page.getByRole("button", { name: "Add Single listing to cart" });
+      await expect(cardAdd).not.toHaveAttribute("title", "Loading your cart");
+      await cardAdd.click();
+      await cardAdd.click();
+      await expect(page.getByText("Not enough stock to add more", { exact: true })).toBeVisible();
+      await photo("card-rejected");
+      await page.goto(`${web}/product/counted`);
+      const add = page.getByRole("button", { name: "Add", exact: true }).filter({ visible: true });
+      await expect(add).not.toHaveAttribute("title", "Loading your cart");
+      await add.click();
+      await page.getByRole("button", { name: "Increase quantity", exact: true }).filter({ visible: true }).click();
+      await page.getByRole("button", { name: "Increase quantity", exact: true }).filter({ visible: true }).click();
+      await add.click();
+      await expect(page.getByText("Not enough stock to add more", { exact: true })).toBeVisible();
+      await photo("detail");
+      await page.goto(`${web}/cart`);
+      const plus = page.getByRole("button", { name: "Increase quantity" });
+      const subtotal = page.getByTestId("cart-items-subtotal");
+      // Read Chrome's AX tree as well as checking that the actual text fits its clipping ancestors.
+      const verifyNote = async (button: typeof plus, label: string, artifact: string) => {
+        await expect(button).toHaveAccessibleDescription(label);
+        const noteId = await button.getAttribute("aria-describedby");
+        const note = page.locator(`[id="${noteId}"]`);
+        await expect(note).toHaveText(label);
+        await note.scrollIntoViewIfNeeded();
+        expect(await note.evaluate((el) => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const rects = Array.from(range.getClientRects());
+          return rects.length > 0 && rects.every((r) => {
+            if (r.left < 0 || r.top < 0 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1) return false;
+            for (let p = el.parentElement; p; p = p.parentElement) {
+              const box = p.getBoundingClientRect();
+              const css = getComputedStyle(p);
+              if (css.overflowX !== "visible" && (r.left < box.left - 1 || r.right > box.right + 1)) return false;
+              if (css.overflowY !== "visible" && (r.top < box.top - 1 || r.bottom > box.bottom + 1)) return false;
+            }
+            return true;
+          });
+        })).toBe(true);
+        const cdp = await context.newCDPSession(page);
+        try {
+          const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+          const evidence = nodes.filter((node) => !node.ignored && node.role?.value === "button"
+            && node.description?.value === label && node.properties?.some((p) => p.name === "disabled" && p.value.value === true));
+          expect(evidence.length).toBeGreaterThan(0);
+          fs.writeFileSync(info.outputPath(`${width}-${artifact}-ax.json`), JSON.stringify(evidence, null, 2));
+        } finally {
+          await cdp.detach();
+        }
+      };
+      await expect(subtotal).toHaveText("K500");
+      await expectTextContrast(subtotal);
+      await expectTextContrast(page.getByRole("link", { name: "Proceed to checkout", exact: true }));
+      await expect(plus.first()).toBeDisabled();
+      await verifyNote(plus.first(), "Only 1 available", "cart-single");
+      await expect(plus.last()).not.toHaveAttribute("aria-describedby", /.+/);
+      await plus.last().click();
+      await expect(subtotal).toHaveText("K750");
+      {
+        const openCart = page.getByRole("button", { name: "Open cart", exact: true });
+        await openCart.press("Enter");
+        const drawer = page.getByRole("dialog", { name: /^Your Cart/ });
+        const closeCart = drawer.getByRole("button", { name: "Close cart", exact: true });
+        const checkout = drawer.getByRole("link", { name: "Proceed to checkout", exact: true });
+        const drawerSubtotal = drawer.getByTestId("cart-drawer-items-subtotal");
+        await expect(closeCart).toBeFocused();
+        await expect(drawer.getByText("Items subtotal", { exact: true })).toHaveCount(1);
+        await expect(drawer.getByText("Delivery is calculated at checkout, where you’ll see your final total.", { exact: true })).toBeVisible();
+        await expect(drawer.getByText("Total", { exact: true })).toHaveCount(0);
+        await expect(drawer.getByText(/Lusaka Area/)).toHaveCount(0);
+        await expect(drawerSubtotal).toHaveText("K750");
+        await expect(drawer.getByText("K750", { exact: true })).toHaveCount(1);
+        await expect(drawer.getByRole("button", { name: "Increase Single listing quantity" })).toBeDisabled();
+        const more = drawer.getByRole("button", { name: "Increase Counted listing quantity" });
+        await more.press("Enter");
+        await expect(more).toBeDisabled();
+        await expect(drawerSubtotal).toHaveText("K1,000");
+        await expect(drawer.getByText("K1,000", { exact: true })).toHaveCount(1);
+        await expect(checkout).toHaveAttribute("href", "/checkout");
+        await page.mouse.move(0, 0);
+        await expectTextContrast(drawerSubtotal);
+        await expectTextContrast(checkout);
+        await checkout.focus();
+        await expect(checkout).toBeFocused();
+        const bounds = await drawer.boundingBox();
+        const viewport = page.viewportSize();
+        expect(bounds).not.toBeNull();
+        expect(viewport).not.toBeNull();
+        for (const control of [drawerSubtotal, checkout]) {
+          await expect(control).toBeInViewport({ ratio: 1 });
+          const box = await control.boundingBox();
+          expect(box).not.toBeNull();
+          expect(box!.x).toBeGreaterThanOrEqual(Math.max(0, bounds!.x) - 1);
+          expect(box!.y).toBeGreaterThanOrEqual(Math.max(0, bounds!.y) - 1);
+          expect(box!.x + box!.width).toBeLessThanOrEqual(Math.min(viewport!.width, bounds!.x + bounds!.width) + 1);
+          expect(box!.y + box!.height).toBeLessThanOrEqual(Math.min(viewport!.height, bounds!.y + bounds!.height) + 1);
+        }
+        await page.keyboard.press("Tab");
+        await expect(closeCart).toBeFocused();
+        await verifyNote(drawer.getByRole("button", { name: "Increase Single listing quantity" }), "Only 1 available", "drawer-single");
+        await photo("drawer");
+        await page.keyboard.press("Escape");
+        await expect(drawer).toBeHidden();
+        await expect(openCart).toBeFocused();
+      }
+      await page.reload();
+      await expect(subtotal).toHaveText("K1,000");
+      await expect(plus.last()).toBeDisabled();
+      await photo("cart-reload");
+      // Pre-snapshot cart rows survive hydration without acquiring invented stock.
+      await page.evaluate(() => {
+        const key = "zogular-cart-storage";
+        const persisted = JSON.parse(localStorage.getItem(key)!);
+        for (const row of persisted.state.items) delete row.knownStock;
+        localStorage.setItem(key, JSON.stringify(persisted));
+      });
+      await page.reload();
+      await expect(subtotal).toHaveText("K1,000");
+      await expect(plus.last()).toBeDisabled();
+      const action = "Check stock on product page";
+      await verifyNote(plus.last(), action, "cart-restored");
+      await photo("cart-restored");
+      await page.getByRole("button", { name: "Decrease quantity" }).click();
+      await expect(subtotal).toHaveText("K750");
+      await page.getByRole("button", { name: "Open cart" }).click();
+      const drawer = page.getByRole("dialog");
+      await verifyNote(drawer.getByRole("button", { name: "Increase Counted listing quantity" }), action, "drawer-restored");
+      await photo("drawer-restored");
+      await drawer.getByRole("link", { name: action }).and(drawer.locator('[href="/product/counted"]')).click();
+      await expect(page).toHaveURL(`${web}/product/counted`);
+      await expect(add).toHaveAttribute("title", "Add Counted listing to cart");
+      await add.click();
+      await page.goto(`${web}/cart`);
+      const recoveryLinks = page.getByRole("link", { name: action });
+      const savedLines = () => page.evaluate(() => {
+        const { state } = JSON.parse(localStorage.getItem("zogular-cart-storage")!);
+        return state.items.map(({ slug, quantity, knownStock }: CartItem) => [slug, quantity, knownStock ?? null]);
+      });
+      await expect(subtotal).toHaveText("K1,000");
+      await expect.poll(savedLines).toEqual([["legacy", 1, null], ["counted", 3, 3]]);
+      await expect(plus.last()).toBeDisabled();
+      await expect(plus.last()).toHaveAccessibleDescription("Only 3 available");
+      await expect(recoveryLinks).toHaveCount(1);
+      await expect(recoveryLinks).toHaveAttribute("href", "/product/legacy");
+      await photo("counted-recovered");
+
+      await recoveryLinks.click();
+      await expect(page).toHaveURL(`${web}/product/legacy`);
+      await expect(add).toHaveAttribute("title", "Not enough stock to add more");
+      await add.click();
+      await expect(page.getByText("Not enough stock to add more", { exact: true })).toBeVisible();
+      await page.goto(`${web}/cart`);
+      await expect(subtotal).toHaveText("K1,000");
+      await expect.poll(savedLines).toEqual([["legacy", 1, 1], ["counted", 3, 3]]);
+      await expect(plus.first()).toBeDisabled();
+      await expect(plus.first()).toHaveAccessibleDescription("Only 1 available");
+      await expect(plus.last()).toHaveAccessibleDescription("Only 3 available");
+      await expect(recoveryLinks).toHaveCount(0);
+      await photo("single-recovered");
+      expect(writes).toEqual([]);
+    });
+  }
+});
 const viewports = [
   { name: "320x568", width: 320, height: 568 },
   { name: "390x844", width: 390, height: 844 },
@@ -946,7 +1246,7 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
   test.skip(!baseUrl, "CONSUMER_CART_CHECKOUT_BASE_URL is required for fixture-based visual QA.");
   test.use({ serviceWorkers: "block" });
 
-  test.beforeEach(async ({ page }) => {
+    test.beforeEach(async ({ page }) => {
     // Test pages must never register a worker that could intercept checkout fixtures.
     await page.addInitScript(() => Reflect.deleteProperty(Navigator.prototype, "serviceWorker"));
     await fulfillStaticDependencies(page);
@@ -1035,13 +1335,22 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
         localStorage.setItem("zogular_auth_user", JSON.stringify({ id: "owner-a", firstName: "Ada", lastName: "Buyer", email: "owner-a@example.test" }));
       });
       const diagnostics = collectDiagnostics(page);
+      const inspectQuoteStates = viewport.width === 1440;
+      const releaseAddresses = deferred<void>();
+      const releaseQuote = deferred<void>();
       await page.route("**/api/backend/**", async (route) => {
         const request = route.request();
         const url = new URL(request.url());
         if (url.pathname.endsWith("/user/me")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(userPayload()) });
         if (url.pathname.endsWith("/cart") && request.method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(cartPayload()) });
-        if (url.pathname.endsWith("/user/addresses")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(addressPayload()) });
-        if (url.pathname.endsWith("/orders/quote")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(quotePayload()) });
+        if (url.pathname.endsWith("/user/addresses")) {
+          if (inspectQuoteStates) await releaseAddresses.promise;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(addressPayload()) });
+        }
+        if (url.pathname.endsWith("/orders/quote")) {
+          if (inspectQuoteStates) await releaseQuote.promise;
+          return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(quotePayload()) });
+        }
         if (url.pathname.endsWith("/wishlist")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "success", results: 0, pagination: { total: 0, page: 1, limit: 100, pages: 0 }, data: { items: [] } }) });
         if (url.pathname.endsWith("/auth/csrf-token")) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: { csrfToken: "fixture-csrf" } }) });
         return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "success", data: { categories: [] } }) });
@@ -1057,8 +1366,21 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
       }
       await page.getByRole("link", { name: "Proceed to Checkout" }).focus();
       await expect(page.getByRole("link", { name: "Proceed to Checkout" })).toBeFocused();
-      await page.goto(`${baseUrl}/checkout`, { waitUntil: "networkidle" });
-      await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
+      const dueNow = page.getByTestId("checkout-delivery-due-now");
+      try {
+        await page.goto(`${baseUrl}/checkout`, { waitUntil: inspectQuoteStates ? "domcontentloaded" : "networkidle" });
+        await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
+        if (inspectQuoteStates) {
+          await expect(dueNow).toHaveText("Pending");
+          await expectTextContrast(dueNow);
+          releaseAddresses.resolve();
+          await expect(dueNow).toHaveText("...");
+          await expectTextContrast(dueNow);
+        }
+      } finally {
+        releaseAddresses.resolve();
+        releaseQuote.resolve();
+      }
       await advanceMobileCheckoutToReview(page);
       await expect.poll(async () => page.getByText("K550", { exact: true }).evaluateAll((elements) => (
         elements.filter((element) => {
@@ -1067,6 +1389,12 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
           return rectangle.width > 0 && rectangle.height > 0 && style.visibility !== "hidden";
         }).length
       ))).toBeGreaterThan(0);
+      await expect(dueNow).toHaveText("K50");
+      await expectTextContrast(dueNow);
+      const placeOrder = page.getByRole("button", { name: "Place Order Now", exact: true });
+      await expect(placeOrder).toBeEnabled();
+      await page.mouse.move(0, 0);
+      await expectTextContrast(placeOrder);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
       expect(diagnostics).toEqual({ consoleErrors: [], pageErrors: [], unexpectedFailedRequests: [], unexpectedBadResponses: [] });
       await page.screenshot({ path: path.resolve(`output/playwright/consumer-cart-checkout-integrity/checkout-${viewport.name}.png`), fullPage: true });
@@ -1415,7 +1743,159 @@ test.describe("consumer cart and checkout production-route acceptance", () => {
     expect(diagnostics).toEqual({ consoleErrors: [], pageErrors: [], unexpectedFailedRequests: [], unexpectedBadResponses: [] });
   });
 
+  test("mounted mobile Review returns to focused address recovery after a same-owner refresh fails", async ({ page }) => {
+    test.skip(process.env.CHECKOUT_MOUNTED_ADDRESS_FIXTURE !== "1", "Requires the scratch-only mounted checkout fixture.");
+    if (!baseUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl)) throw new Error("Private loopback fixture required.");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(() => {
+      localStorage.clear();
+      localStorage.setItem("zogular_auth_user", JSON.stringify({ id: "owner-a", firstName: "Ada", lastName: "Buyer", email: "owner-a@example.test" }));
+    });
+    const refreshStarted = Promise.withResolvers<void>();
+    const releaseFailure = Promise.withResolvers<void>();
+    let failRefresh = false;
+    let orderPosts = 0;
+    const diagnostics = collectDiagnostics(page, {
+      badResponses: [{ method: "GET", path: "/api/backend/user/addresses", status: 503 }],
+    });
+    await page.route("**/api/backend/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.endsWith("/user/me")) return route.fulfill({ json: userPayload() });
+      if (pathname.endsWith("/cart") && request.method() === "GET") return route.fulfill({ json: cartPayload() });
+      if (pathname.endsWith("/user/addresses")) {
+        if (!failRefresh) return route.fulfill({ json: addressPayload() });
+        refreshStarted.resolve();
+        await releaseFailure.promise;
+        return route.fulfill({ status: 503, json: { status: "fail", message: "fixture internal address failure" } });
+      }
+      if (pathname.endsWith("/orders/quote")) return route.fulfill({ json: quotePayload() });
+      if (pathname.endsWith("/auth/csrf-token")) return route.fulfill({ json: { data: { csrfToken: "fixture-review-recovery" } } });
+      if (pathname.endsWith("/orders") && request.method() === "POST") {
+        orderPosts++;
+        return route.fulfill({ status: 500, json: { status: "fail" } });
+      }
+      return route.fulfill({ json: { status: "success", data: { categories: [] } } });
+    });
+
+    try {
+      await page.goto(`${baseUrl}/checkout-address-revalidation-fixture`);
+      await expect(page.getByRole("radio")).toBeChecked();
+      await advanceMobileCheckoutToReview(page);
+      const placeOrder = page.getByRole("button", { name: "Place Order Now" });
+      const checkoutProgress = page.getByRole("progressbar", { name: "Checkout Progress" });
+      await expect(placeOrder).toBeEnabled();
+      await expect(checkoutProgress).toHaveAttribute("aria-valuenow", "80");
+
+      failRefresh = true;
+      await page.getByRole("button", { name: "Simulate same-owner address refresh" }).click();
+      await refreshStarted.promise;
+      await expect(checkoutProgress).toHaveAttribute("aria-valuenow", "80");
+      await expect(placeOrder).toBeDisabled();
+      releaseFailure.resolve();
+
+      const heading = page.getByRole("heading", { name: /Delivery Address/ });
+      const section = page.locator("section").filter({ has: heading });
+      await expect(checkoutProgress).toHaveAttribute("aria-valuenow", "40");
+      await expect(section.getByRole("alert")).toHaveText("This service is temporarily unavailable. Please try again in a moment.");
+      await expect(heading).toBeFocused();
+      await expect(heading).toBeInViewport();
+      await expect(placeOrder).toBeHidden();
+      await page.screenshot({ path: path.resolve("output/playwright/consumer-cart-checkout-integrity/address-refresh-from-review-390x844.png") });
+
+      failRefresh = false;
+      await section.getByRole("button", { name: "Try again" }).press("Enter");
+      await expect(section.getByRole("radio")).toBeChecked();
+      await expect(section.getByRole("alert")).toHaveCount(0);
+      await advanceMobileCheckoutToReview(page);
+      await expect(placeOrder).toBeEnabled();
+      await expect(checkoutProgress).toHaveAttribute("aria-valuenow", "80");
+      expect(orderPosts).toBe(0);
+      expect(diagnostics).toEqual({ consoleErrors: [], pageErrors: [], unexpectedFailedRequests: [], unexpectedBadResponses: [] });
+    } finally {
+      releaseFailure.resolve();
+    }
+  });
+
   for (const vp of [{ name: "390x844", width: 390, height: 844 }, { name: "1440x900", width: 1440, height: 900 }] as const) {
+    test(`address loading failure recovers without a stale submit alert or order write at ${vp.name}`, async ({ page }) => {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.addInitScript(() => {
+        localStorage.clear();
+        localStorage.setItem("zogular_auth_user", JSON.stringify({ id: "owner-a", firstName: "Ada", lastName: "Buyer", email: "owner-a@example.test" }));
+      });
+      const releaseRetry = Promise.withResolvers<void>();
+      const retryStarted = Promise.withResolvers<void>();
+      const addressFailure = "This service is temporarily unavailable. Please try again in a moment.";
+      const privateDiagnostic = "fixture internal address failure";
+      let retryRequested = false;
+      let orderPosts = 0;
+      const diagnostics = collectDiagnostics(page, {
+        badResponses: [
+          { method: "GET", path: "/api/backend/user/addresses", status: 503 },
+          { method: "POST", path: "/api/backend/orders", status: 422 },
+        ],
+      });
+      await page.route("**/api/backend/**", async (route) => {
+        const request = route.request();
+        const pathname = new URL(request.url()).pathname;
+        if (pathname.endsWith("/user/me")) return route.fulfill({ json: userPayload() });
+        if (pathname.endsWith("/cart") && request.method() === "GET") return route.fulfill({ json: cartPayload() });
+        if (pathname.endsWith("/user/addresses")) {
+          if (!retryRequested) return route.fulfill({ status: 503, json: { status: "fail", message: privateDiagnostic } });
+          retryStarted.resolve();
+          await releaseRetry.promise;
+          return route.fulfill({ json: addressPayload() });
+        }
+        if (pathname.endsWith("/orders/quote")) return route.fulfill({ json: quotePayload() });
+        if (pathname.endsWith("/auth/csrf-token")) return route.fulfill({ json: { data: { csrfToken: "fixture-address-retry" } } });
+        if (pathname.endsWith("/orders") && request.method() === "POST") {
+          orderPosts++;
+          return route.fulfill({ status: 422, json: { status: "fail", message: "fixture internal order rejection" } });
+        }
+        return route.fulfill({ json: { status: "success", data: { categories: [] } } });
+      });
+
+      try {
+        await page.goto(`${baseUrl}/checkout`, { waitUntil: "networkidle" });
+        const heading = page.getByRole("heading", { name: /Delivery Address/ });
+        const section = page.locator("section").filter({ has: heading });
+        const placeOrder = page.getByRole("button", { name: "Place Order Now" });
+        await expect(section.getByRole("alert")).toHaveText(addressFailure);
+        await expect(page.getByText(addressFailure, { exact: true })).toHaveCount(1);
+        await expect(page.getByText(privateDiagnostic)).toHaveCount(0);
+        if (vp.width >= 768) await expect(placeOrder).toBeDisabled();
+        await page.screenshot({ path: path.resolve(`output/playwright/consumer-cart-checkout-integrity/address-failed-${vp.name}.png`) });
+
+        retryRequested = true;
+        await section.getByRole("button", { name: "Try again" }).press("Enter");
+        await retryStarted.promise;
+        await expect(heading).toBeFocused();
+        await expect(section.getByRole("status")).toHaveText("Loading delivery addresses...");
+        await expect(section.getByRole("button", { name: "Try again" })).toHaveCount(0);
+        if (vp.width >= 768) await expect(placeOrder).toBeDisabled();
+
+        releaseRetry.resolve();
+        await expect(section.getByRole("radio")).toBeChecked();
+        await expect(page.getByText(addressFailure, { exact: true })).toHaveCount(0);
+        await advanceMobileCheckoutToReview(page);
+        await expect(placeOrder).toBeEnabled();
+        await placeOrder.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.resolve(`output/playwright/consumer-cart-checkout-integrity/address-recovered-${vp.name}.png`) });
+        expect(orderPosts).toBe(0);
+
+        // Only the deliberate submit reaches the synthetic order endpoint, which never creates an order.
+        await placeOrder.click();
+        await expect(page.getByText("Some cart details changed. Review your cart and try again.", { exact: true })).toBeVisible();
+        await expect(page.getByText("fixture internal order rejection")).toHaveCount(0);
+        await expect(page.getByText(addressFailure, { exact: true })).toHaveCount(0);
+        expect(orderPosts).toBe(1);
+        expect(diagnostics).toEqual({ consoleErrors: [], pageErrors: [], unexpectedFailedRequests: [], unexpectedBadResponses: [] });
+      } finally {
+        releaseRetry.resolve();
+      }
+    });
+
     test(`CSRF 403 on order creation performs 1 POST, shows safe retry copy, and succeeds on second deliberate click at ${vp.name}`, async ({ page }) => {
       await page.setViewportSize({ width: vp.width, height: vp.height });
       await page.addInitScript(() => {

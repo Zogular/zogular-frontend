@@ -2,14 +2,13 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
   ShoppingCart,
   Plus,
   Minus,
   Trash2,
   ArrowRight,
-  ShieldCheck,
   PackageOpen,
   AlertCircle,
   RefreshCw,
@@ -27,8 +26,7 @@ import {
   SheetFooter,
 } from "@/components/ui/sheet";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Separator } from "@/components/ui/separator";
-import { useCart, type CartItem } from "@/hooks/use-cart";
+import { CHECK_PRODUCT_STOCK, guestIncreaseBlock, useCart, type CartItem } from "@/hooks/use-cart";
 
 type CartDrawerProps = {
   children: ReactNode;
@@ -57,6 +55,8 @@ function CartItemRow({
   onRemove: (identity: CartIdentity) => void;
 }) {
   const identity: CartIdentity = { id: item.id, variant: item.variant };
+  const block = useCart((state) => guestIncreaseBlock(state, item));
+  const stockNoteId = useId();
 
   return (
     <div className="flex gap-4">
@@ -121,15 +121,21 @@ function CartItemRow({
 
             <button
               type="button"
-              title="Increase quantity"
+              disabled={Boolean(block)}
+              aria-describedby={block ? stockNoteId : undefined}
               onClick={() => onIncrease(identity)}
               aria-label={`Increase ${item.name} quantity`}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-white text-zinc-600 transition-all hover:text-[#009E49] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#009E49] focus-visible:ring-offset-2"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-white text-zinc-600 transition-all enabled:hover:text-[#009E49] enabled:hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#009E49] focus-visible:ring-offset-2 disabled:opacity-40"
             >
               <Plus className="h-3 w-3" />
             </button>
           </div>
         </div>
+        {block && <p id={stockNoteId} className="mt-1 text-xs leading-5 text-zinc-600">
+          {block === CHECK_PRODUCT_STOCK
+            ? <Link href={`/product/${item.slug}`} onClick={onNavigate} className="inline-block py-1 underline underline-offset-2">{block}</Link>
+            : block}
+        </p>}
       </div>
     </div>
   );
@@ -175,7 +181,6 @@ export function CartDrawer({ children }: CartDrawerProps) {
   const displayItemCount = isReady ? itemCount : 0;
   const displayItems = isReady ? items : [];
   const displayTotalAmount = isReady ? totalAmount : 0;
-  const total = displayTotalAmount;
   const closeDrawer = () => setOpen(false);
 
   return (
@@ -244,44 +249,24 @@ export function CartDrawer({ children }: CartDrawerProps) {
             </ScrollArea>
 
             <SheetFooter className="shrink-0 flex flex-col border-t border-zinc-200/50 bg-white/60 px-6 pt-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] backdrop-blur-md">
-              <div className="mb-5 space-y-3">
-                <div className="flex items-center justify-between text-sm font-medium text-zinc-500">
-                  <span>
-                    Subtotal ({displayItemCount} item{displayItemCount > 1 ? "s" : ""})
-                  </span>
-                  <span className="font-bold text-zinc-900">
+              <div className="mb-3 space-y-2">
+                <dl className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                  <dt className="text-base font-bold text-zinc-900">Items subtotal</dt>
+                  <dd data-testid="cart-drawer-items-subtotal" className="min-w-0 wrap-anywhere text-right text-xl font-black text-zinc-900">
                     {formatCurrency(displayTotalAmount)}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between text-sm font-medium text-zinc-500">
-                  <span>Delivery (Lusaka Area)</span>
-                  <span className="font-bold text-zinc-500">
-                    Calculated at checkout
-                  </span>
-                </div>
-
-                <Separator className="bg-zinc-200" />
-
-                <div className="flex items-center justify-between">
-                  <span className="text-base font-bold text-zinc-900">Total</span>
-                  <span className="text-xl font-black text-[#FF6B00]">
-                    {formatCurrency(total)}
-                  </span>
-                </div>
+                  </dd>
+                </dl>
+                <p className="text-xs font-medium leading-relaxed text-zinc-600">
+                  Delivery is calculated at checkout, where you’ll see your final total.
+                </p>
               </div>
 
-              <Button asChild className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#009E49] text-base font-bold text-white shadow-lg shadow-[#009E49]/20 transition-all hover:-translate-y-0.5 hover:bg-[#00853d]">
+              <Button asChild className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#00853d] text-base font-bold text-white shadow-lg shadow-[#009E49]/20 transition-all hover:-translate-y-0.5 hover:bg-[#007d3a]">
                 <Link href="/checkout" onClick={closeDrawer}>
                   Proceed to checkout
                   <ArrowRight className="h-4 w-4" />
                 </Link>
               </Button>
-
-              <div className="mt-4 flex items-center justify-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                <ShieldCheck className="h-3.5 w-3.5 text-[#009E49]" />
-                Totals confirmed at checkout
-              </div>
             </SheetFooter>
           </>
         ) : (
