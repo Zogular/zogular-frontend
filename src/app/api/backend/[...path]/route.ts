@@ -246,7 +246,7 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const rejectRedirect = isCheckoutOrderPost || supportReply || listingRevisionWrite;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -258,6 +258,12 @@ async function handler(request: Request, context: RouteContext) {
     });
   } catch (error) {
     if (!rejectRedirect) throw error;
+    if (isCheckoutOrderPost) {
+      return NextResponse.json(
+        { status: "fail", message: "We could not confirm whether your order was placed." },
+        { status: 502, headers: { "Cache-Control": CHECKOUT_ORDER_CACHE_CONTROL } },
+      );
+    }
     return NextResponse.json(
       { status: "fail", message: supportReply
         ? "We could not confirm whether your reply was sent."

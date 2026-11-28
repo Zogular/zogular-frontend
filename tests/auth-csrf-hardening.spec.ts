@@ -261,6 +261,7 @@ test("checkout order proxy enforces the backend cache policy only on the order P
     const fetchMock = installFetchMock((url, init) => {
       expect(url.pathname).toBe("/api/v1/" + path.join("/"));
       expect(init.cache).toBe("no-store");
+      expect(init.redirect).toBe(method === "POST" && path.length === 1 ? "error" : undefined);
       expect(new Headers(init.headers).has("X-Unrelated")).toBe(false);
       return jsonResponse(payload, status, upstreamCache ? { "Cache-Control": upstreamCache } : {});
     });
@@ -278,6 +279,30 @@ test("checkout order proxy enforces the backend cache policy only on the order P
     } finally {
       fetchMock.restore();
     }
+  }
+});
+
+test("checkout order proxy returns a private unconfirmed result without repeating a rejected upstream request", async () => {
+  const fetchMock = installFetchMock(() => { throw new TypeError("Fixture-only upstream detail"); });
+  try {
+    const response = await proxyPost(
+      new Request("http://frontend.test/api/backend/orders", {
+        method: "POST",
+        headers: { Cookie: "_csrf=incoming-csrf", "X-CSRF-Token": "incoming-csrf" },
+        body: "{}",
+      }),
+      { params: Promise.resolve({ path: ["orders"] }) },
+    );
+    expect(fetchMock.calls.map(({ method, redirect }) => ({ method, redirect })))
+      .toEqual([{ method: "POST", redirect: "error" }]);
+    expect(response.status).toBe(502);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    await expect(response.json()).resolves.toEqual({
+      status: "fail",
+      message: "We could not confirm whether your order was placed.",
+    });
+  } finally {
+    fetchMock.restore();
   }
 });
 
