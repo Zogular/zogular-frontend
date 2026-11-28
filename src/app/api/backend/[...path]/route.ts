@@ -165,6 +165,17 @@ function isSupportReplyPost(method: string, path: string[]): boolean {
     isOpaqueSegment(ticketId);
 }
 
+function isSellerContactReviewPath(path: string[]): boolean {
+  const [area, resource] = path;
+  return /^admin$/i.test(area) && /^seller-business-contact-requests$/i.test(resource);
+}
+
+function isSellerContactDecisionPost(method: string, path: string[]): boolean {
+  const [, , requestId, action] = path;
+  return method === "POST" && path.length === 4 && isSellerContactReviewPath(path) &&
+    isOpaqueSegment(requestId) && /^decision$/i.test(action);
+}
+
 function isListingRevisionWrite(method: string, path: string[]): boolean {
   const [area, resource, productId, revisions, action, target, suffix] = path;
   if (!/^products$/i.test(resource) || !/^listing-revisions$/i.test(revisions) || !isOpaqueSegment(productId)) {
@@ -188,6 +199,8 @@ async function handler(request: Request, context: RouteContext) {
   const path = params.path ?? [];
   const requestUrl = new URL(request.url);
   const method = request.method.toUpperCase();
+  const contactReview = isSellerContactReviewPath(path);
+  const contactReviewHeaders = contactReview ? { "Cache-Control": "private, no-store" } : undefined;
   const headers = copyRequestHeaders(request);
   const rawCookie = request.headers.get("cookie");
 
@@ -225,6 +238,9 @@ async function handler(request: Request, context: RouteContext) {
       }
 
       if (!csrfHeaders) {
+        if (contactReview) {
+          return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503, headers: contactReviewHeaders });
+        }
         return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });
       }
 
@@ -240,7 +256,8 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const contactDecision = isSellerContactDecisionPost(method, path);
+  const rejectRedirect = supportReply || listingRevisionWrite || contactDecision;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -251,6 +268,14 @@ async function handler(request: Request, context: RouteContext) {
       ...(rejectRedirect ? { redirect: "error" } : {}),
     });
   } catch (error) {
+    if (contactReview) {
+      return NextResponse.json(
+        { status: "fail", message: contactDecision
+          ? "We could not confirm whether the contact review was saved."
+          : "The contact request could not be loaded." },
+        { status: 502, headers: contactReviewHeaders },
+      );
+    }
     if (!rejectRedirect) throw error;
     return NextResponse.json(
       { status: "fail", message: supportReply
@@ -260,10 +285,12 @@ async function handler(request: Request, context: RouteContext) {
     );
   }
 
+  const responseHeaders = buildResponseHeaders(backendResponse);
+  if (contactReview) responseHeaders.set("Cache-Control", "private, no-store");
   return new NextResponse(backendResponse.body, {
     status: backendResponse.status,
     statusText: backendResponse.statusText,
-    headers: buildResponseHeaders(backendResponse),
+    headers: responseHeaders,
   });
 }
 

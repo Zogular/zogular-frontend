@@ -42,10 +42,12 @@ const ADMIN_DESKTOP_MEDIA_QUERY = "(min-width: 64rem)";
 export default function AdminShell({
   children,
   identity,
+  canReviewSellerContacts = false,
   initialSidebarMode = "expanded",
 }: {
   children: React.ReactNode;
   identity: AdminIdentity;
+  canReviewSellerContacts?: boolean;
   initialSidebarMode?: AdminSidebarMode;
 }) {
   const pathname = usePathname();
@@ -55,8 +57,8 @@ export default function AdminShell({
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isCommandOpen, setIsCommandOpen] = useState(false);
   const navigationGroups = useMemo(
-    () => buildAdminShellNavigation(identity),
-    [identity],
+    () => buildAdminShellNavigation(identity, canReviewSellerContacts),
+    [identity, canReviewSellerContacts],
   );
   const routeContext = useMemo(
     () => resolveAdminShellRouteContext(navigationGroups, pathname),
