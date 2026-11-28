@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { expect, test, type Page } from "@playwright/test";
+import { join, relative, resolve, sep } from "node:path";
+import { chromium, expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { compile } from "@tailwindcss/node";
 import { Scanner } from "@tailwindcss/oxide";
 import { listingRevisionProjections, listingRevisionReservationSchema } from "../src/features/listing-revisions/types";
@@ -41,9 +41,8 @@ test("reservation projections distinguish absence, OPEN, and exact outcomes with
   }).success).toBe(false);
 });
 
-test.describe("mounted seller reservation flow", () => {
 // Mount the real edit page and application context with only navigation and HTTP replaced.
-test.beforeAll(async () => {
+async function compileSellerFixture(flagOff = false) {
   const root = process.cwd();
   const scratch = await mkdtemp(join(tmpdir(), "zogular-a5-panel-"));
   try {
@@ -65,6 +64,7 @@ export const usePathname = () => location.pathname;`);
 import { useEffect, useState } from "react";
 import EditSellerProductPage from "@/app/seller/products/[id]/edit/page";
 import { SellerApplicationContext } from "@/components/seller/SellerApplicationContext";
+${flagOff ? 'import { Toaster } from "sonner";' : ""}
 function Fixture() {
   const [sellerId, setSellerId] = useState(window.fixtureSellerId);
   useEffect(() => {
@@ -77,7 +77,7 @@ function Fixture() {
     <EditSellerProductPage />
   </SellerApplicationContext.Provider>;
 }
-createRoot(document.getElementById("app")).render(<Fixture />);`);
+createRoot(document.getElementById("app")).render(${flagOff ? '<><Fixture /><Toaster position="top-center" richColors /></>' : "<Fixture />"});`);
     const webpack = requireFromRepo("next/dist/compiled/webpack/bundle5")().webpack;
     const compiler = webpack({
       mode: "production", context: root, entry, output: { path: scratch, filename: "panel.js" },
@@ -89,27 +89,152 @@ createRoot(document.getElementById("app")).render(<Fixture />);`);
         "process.env.INTERNAL_BACKEND_URL": "undefined",
         "process.env.NEXT_PUBLIC_API_URL": "undefined",
         "process.env.NEXT_PUBLIC_API_PROXY_URL": '"/api/backend"',
-        "process.env.NEXT_PUBLIC_PRODUCT_LISTING_REVISIONS_ENABLED": "window.fixtureA5Enabled",
+        "process.env.NEXT_PUBLIC_PRODUCT_LISTING_REVISIONS_ENABLED": flagOff ? '"false"' : "window.fixtureA5Enabled",
       })],
     });
+    const files = [panel, ...["button", "input", "textarea"].map((name) => `src/components/ui/${name}.tsx`)];
     try {
       await new Promise<void>((done, reject) => compiler.run((error: Error | null, stats: {
         hasErrors: () => boolean; toString: (options: string) => string;
-      } | undefined) => error ? reject(error) : stats?.hasErrors()
-        ? reject(new Error(stats.toString("errors-only"))) : done()));
+        compilation: { fileDependencies: Iterable<string> };
+      } | undefined) => {
+        if (error || !stats || stats.hasErrors()) {
+          return reject(error ?? new Error(stats?.toString("errors-only") ?? "Missing fixture build"));
+        }
+        if (flagOff) {
+          // Include the actual legacy form's utility CSS, not just the revision panel styles.
+          files.push(...[...stats.compilation.fileDependencies].map((file) => relative(root, file))
+            .filter((file) => file.startsWith(`src${sep}`) && /\.tsx?$/.test(file)));
+        }
+        done();
+      }));
     } finally {
       await new Promise<void>((done, reject) => compiler.close((error: Error | null) => error ? reject(error) : done()));
     }
-    bundle = await readFile(join(scratch, "panel.js"), "utf8");
-    const files = [panel, ...["button", "input", "textarea"].map((name) => `src/components/ui/${name}.tsx`)];
+    const compiledBundle = await readFile(join(scratch, "panel.js"), "utf8");
     const scanner = new Scanner({ sources: [] });
     const { build } = await compile(await readFile("src/app/globals.css", "utf8"), { base: resolve("src/app"), onDependency() {} });
-    css = build(scanner.scanFiles(await Promise.all(files.map(async (file) => ({
+    const compiledCss = build(scanner.scanFiles(await Promise.all([...new Set(files)].map(async (file) => ({
       content: await readFile(file, "utf8"), extension: "tsx",
     })))));
+    return { bundle: compiledBundle, css: compiledCss };
   } finally {
     await rm(scratch, { recursive: true });
   }
+}
+
+const legacyTest = test.extend<{ legacyContext: BrowserContext }>({
+  legacyContext: async ({}, provide) => {
+    const browser = await chromium.launch({
+      channel: "chrome", args: ["--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=<-loopback>"],
+    });
+    try {
+      const context = await browser.newContext({ viewport: { width: 375, height: 812 }, serviceWorkers: "block" });
+      try { await provide(context); } finally { await context.close(); }
+    } finally {
+      await browser.close();
+    }
+  },
+});
+
+legacyTest.describe("flag-off legacy seller editing", () => {
+  legacyTest("published mobile listing saves for review without requesting revisions", async ({ legacyContext: context }, info) => {
+    test.setTimeout(60_000);
+    const compiled = await compileSellerFixture(true);
+    const page = await context.newPage();
+    const productPath = `/api/backend/vendor/products/${productId}`;
+    const category = { id: "8a9992ee-bdfe-4cc6-92b8-3dcc9fa0acc0", name: "Desk Lamps", slug: "desk-lamps", parentId: null };
+    const product = {
+      ...live, status: "PUBLISHED", isApproved: true, isSold: false, approvedAt: "2026-10-01T09:00:00.000Z",
+      slug: "desk-lamp", condition: "NEW", category: "OTHER", stock: 5,
+      categoryRef: category, categorySlug: category.slug, subcategorySlug: category.slug,
+      createdAt: "2026-10-01T09:00:00.000Z", updatedAt: "2026-10-01T09:00:00.000Z",
+      images: [{ url: `${origin}/fixture-image.svg`, width: 32, height: 32 }],
+    };
+    const revisions: string[] = [];
+    const unexpected: string[] = [];
+    const writes: { method: string; path: string; body: unknown; csrf?: string }[] = [];
+    context.on("request", (request) => {
+      if (/\/listing-revisions(?:\/|$)/.test(new URL(request.url()).pathname)) revisions.push(request.method());
+    });
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const method = request.method();
+      if (url.origin !== origin) return route.abort();
+      if (method === "GET") {
+        if (url.pathname === "/seller-edit") return route.fulfill({
+          contentType: "text/html",
+          body: `<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/panel.css"><div id="app" style="padding:16px"></div><script>window.process={env:{}};window.fixtureSellerId=${JSON.stringify(sellerA)}</script><script src="/panel.js"></script>`,
+        });
+        if (url.pathname === "/panel.css") return route.fulfill({ contentType: "text/css", body: compiled.css });
+        if (url.pathname === "/panel.js") return route.fulfill({ contentType: "text/javascript", body: compiled.bundle });
+        if (url.pathname === "/fixture-image.svg") return route.fulfill({
+          contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#009e49"/></svg>',
+        });
+        if (url.pathname === "/favicon.ico") return route.fulfill({ status: 204 });
+        if (url.pathname === "/api/backend/categories") return route.fulfill({ json: { data: { categories: [category] } } });
+        if (url.pathname === `/api/backend/categories/${category.slug}/attributes`) return route.fulfill({
+          json: { data: { attributes: [
+            { id: "95f951b9-e591-4c7a-8bc2-35a298afccc0", name: "Finish", slug: "finish", type: "text", isRequired: false, sortOrder: 1 },
+          ] } },
+        });
+        if (url.pathname === "/api/backend/auth/csrf-token") return route.fulfill({ json: { csrfToken: "fixture" } });
+        if (url.pathname === productPath) return route.fulfill({ json: { status: "success", data: { product } } });
+      } else {
+        const body = request.postDataJSON();
+        writes.push({ method, path: url.pathname, body, csrf: request.headers()["x-csrf-token"] });
+        if (url.pathname === productPath && method === "PATCH") return route.fulfill({
+          json: { status: "success", data: { product: { ...product, ...body, status: "PENDING_REVIEW" } } },
+        });
+      }
+      unexpected.push(`${method} ${url.pathname}`);
+      return route.abort();
+    });
+    await page.goto(`${origin}/seller-edit`);
+    await expect(page.getByRole("heading", { name: "Edit Product" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Submit revision for review" })).toHaveCount(0);
+    const title = page.locator("#product-title");
+    const edited = "Updated desk lamp";
+    await expect(title).toHaveValue(live.title);
+    await expect(page.getByText("1 category detail loaded for Desk Lamps.")).toBeVisible();
+    await title.fill(edited);
+    await page.getByTestId("product-listing-mobile-actions").getByRole("button", { name: "Submit for Review", exact: true }).click();
+    const confirm = page.getByRole("button", { name: "Save and submit for review" });
+    await expect(confirm).toBeVisible();
+    const expectNoClipping = async () => {
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+    };
+    await expectNoClipping();
+    await expect(confirm).toBeInViewport({ ratio: 1 });
+    expect(writes).toEqual([]);
+    await confirm.click();
+    const pending = page.getByRole("heading", { name: "Withdraw review before editing" });
+    await expect(pending).toBeVisible();
+    const success = page.getByText("Product updated and submitted for review.", { exact: true });
+    await expect(success).toBeVisible();
+    await expect(success).toBeInViewport({ ratio: 1 });
+    await expectNoClipping();
+    await page.screenshot({ path: info.outputPath("legacy-save-mobile.png"), animations: "disabled" });
+    await expect(success).toBeHidden({ timeout: 8_000 });
+    await expect(pending).toBeInViewport({ ratio: 1 });
+    await expectNoClipping();
+    expect(writes).toEqual([expect.objectContaining({
+      method: "PATCH", path: productPath, csrf: "fixture",
+      body: expect.objectContaining({ title: edited, status: "PENDING_REVIEW" }),
+    })]);
+    expect(revisions).toEqual([]);
+    expect(unexpected).toEqual([]);
+    await writeFile(info.outputPath("legacy-save-counters.json"), JSON.stringify({
+      writes: writes.length, revisionRequests: revisions.length, unexpectedRequests: unexpected.length,
+    }));
+    await page.screenshot({ path: info.outputPath("legacy-save-settled-mobile.png"), animations: "disabled" });
+  });
+});
+
+test.describe("mounted seller reservation flow", () => {
+test.beforeAll(async () => {
+  ({ bundle, css } = await compileSellerFixture());
 });
 
 type FixtureOptions = {
