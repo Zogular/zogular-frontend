@@ -20,13 +20,15 @@ const details = {
   proposedContacts: { businessEmail: newEmail, businessPhone: null },
 };
 
-type Scenario = "approve" | "stale" | "deny" | "outage" | "revoked" | "conflict";
+type Scenario = "approve" | "stale" | "deny" | "outage" | "revoked" | "conflict" | "held";
 let scenario: Scenario;
 let fixture: Server | undefined;
 let decisionStatus: "APPROVED" | "REJECTED" | null;
 let decisionCalls: Array<{ body: unknown; cookie: boolean; csrf: boolean }>;
 let fixtureErrors: string[];
 let authorizedDetailReads: number;
+let denseQueue: boolean;
+let heldDecision: Promise<void> | undefined;
 
 test.use({
   channel: "chrome", serviceWorkers: "block", storageState: { cookies: [], origins: [] },
@@ -64,7 +66,14 @@ test.beforeAll(async () => {
       if (url.pathname === apiPath && req.method === "GET") {
         if (scenario === "deny" || scenario === "revoked") return fail(403);
         if (scenario === "outage") return fail(503);
-        return ok({ requests: [summary], pagination: { page: Number(url.searchParams.get("page")), limit: 20, hasNextPage: false } });
+        const page = Number(url.searchParams.get("page"));
+        const row = url.searchParams.get("status") === "APPROVED"
+          ? { ...summary, status: "APPROVED", version: reviewedAt, reviewedAt }
+          : summary;
+        const requests = denseQueue ? Array.from({ length: 20 }, (_, index) => index === 19 ? row : {
+          ...row, id: `a${String(index).padStart(7, "0")}-53f9-42e2-ac72-80473a78ae40`,
+        }) : [row];
+        return ok({ requests, pagination: { page, limit: 20, hasNextPage: denseQueue && page === 1 } });
       }
       if (url.pathname === `${apiPath}/${id}` && req.method === "GET") {
         if (scenario === "deny" || scenario === "revoked") return fail(403);
@@ -86,6 +95,7 @@ test.beforeAll(async () => {
         const cookie = Boolean(req.headers.cookie?.includes(`_csrf=${csrf}`));
         const token = req.headers["x-csrf-token"] === csrf;
         decisionCalls.push({ body, cookie, csrf: token });
+        if (scenario === "held") await heldDecision;
         if (!token || !cookie || scenario === "revoked") return fail(403);
         if (scenario === "conflict") return fail(409);
         decisionStatus = body.decision;
@@ -110,6 +120,8 @@ test.beforeEach(async ({ context }) => {
   decisionStatus = null;
   decisionCalls = [];
   fixtureErrors = [];
+  denseQueue = false;
+  heldDecision = undefined;
   await containAuditNetwork(context, [origin]);
   await context.addCookies([
     { name: "zogular_admin_session", value: "fixture-admin-session", domain: host, path: "/", httpOnly: true },
@@ -159,6 +171,71 @@ for (const width of [320, 1440]) {
     }]);
   });
 }
+
+test("keeps filtered page and queue scroll for both return paths", async ({ page }) => {
+  denseQueue = true;
+  decisionStatus = "APPROVED";
+  const queue = `${origin}${queuePath}?status=APPROVED&page=2`;
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto(queue);
+  await expect(page.getByRole("link", { name: "Approved", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByText("Page 2", { exact: true })).toBeVisible();
+  const row = page.getByRole("link", { name: "View request c1db13a9", exact: true });
+  const scrollPosition = () => page.getByTestId("admin-main-scroll").evaluate((element) => element.scrollTop);
+  for (const back of ["browser", "explicit"]) {
+    await row.scrollIntoViewIfNeeded();
+    const saved = await scrollPosition();
+    expect(saved).toBeGreaterThan(200);
+    await row.click();
+    await expect(page.getByRole("heading", { name: "Business Contact Request", exact: true })).toBeVisible();
+    if (back === "browser") await page.goBack();
+    else await page.getByRole("link", { name: "Back to requests", exact: true }).click();
+    await expect(page).toHaveURL(queue);
+    await expect(page.getByText("Page 2", { exact: true })).toBeVisible();
+    await expect.poll(async () => Math.abs(await scrollPosition() - saved)).toBeLessThanOrEqual(8);
+  }
+});
+
+test("revocation blocks a direct detail after using browser Back", async ({ page }) => {
+  const response = await page.goto(`${origin}${queuePath}/${id}`);
+  expect(await response!.text()).not.toContain(newEmail);
+  await expect(page.getByText(`Proposed: ${newEmail}`, { exact: true })).toBeVisible();
+  const readsBeforeRevocation = authorizedDetailReads;
+  await page.getByRole("link", { name: "Back to requests", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Business Contact Requests", exact: true })).toBeVisible();
+  scenario = "revoked";
+  await page.goBack();
+  await expect(page.getByRole("alert").filter({ hasText: "Your access" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(newEmail);
+  await expect(page.getByRole("button", { name: "Approve change" })).toHaveCount(0);
+  expect(decisionCalls).toHaveLength(0);
+  expect(authorizedDetailReads).toBe(readsBeforeRevocation);
+});
+
+test("hiding contact data cannot release an in-flight decision lock", async ({ page }) => {
+  scenario = "held";
+  let release!: () => void;
+  heldDecision = new Promise<void>((resume) => { release = resume; });
+  try {
+    await page.goto(`${origin}${queuePath}/${id}`);
+    await page.getByRole("button", { name: "Approve change" }).click();
+    await page.getByRole("button", { name: "Confirm approval" }).click();
+    await expect.poll(() => decisionCalls.length).toBe(1);
+    // Exercise the page lifecycle while the real, loopback POST is held in the fixture.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    await expect(page.locator("body")).not.toContainText(newEmail);
+    await expect(page.getByRole("button", { name: "Approve change" })).toHaveCount(0);
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await expect(page.getByText(`Proposed: ${newEmail}`, { exact: true })).toBeVisible();
+    await expect(page.getByText("Saving the decision...", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Approve change" })).toHaveCount(0);
+    expect(decisionCalls).toHaveLength(1);
+  } finally {
+    release();
+  }
+  await expect(page.getByRole("status").filter({ hasText: "Contact change approved." })).toBeVisible();
+  expect(decisionCalls).toHaveLength(1);
+});
 
 for (const failure of ["deny", "outage", "revoked", "conflict"] as const) {
   test(`review holds on ${failure}`, async ({ page }) => {

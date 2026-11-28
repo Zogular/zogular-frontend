@@ -2,9 +2,19 @@
 
 import { apiClient } from "@/services/api";
 import {
-  contactRequestId, contactReviewDecisionInput, contactReviewDecisionResponse, contactReviewEndpoint,
+  contactRequestId, contactReviewDecisionInput, contactReviewDecisionResponse, contactReviewDetailResponse, contactReviewEndpoint,
   type ContactReviewDecisionInput,
 } from "@/features/admin-seller-contact-requests/contact-review-contract";
+
+export async function readContactReviewRequest(id: string, signal: AbortSignal) {
+  const requestId = contactRequestId.parse(id).toLowerCase();
+  const wire = await apiClient<unknown>(`${contactReviewEndpoint}/${requestId}`, {
+    method: "GET", cache: "no-store", signal, skipAuthRefresh: true,
+  });
+  const { data } = contactReviewDetailResponse.parse(wire);
+  if (data.request.id !== requestId) throw new Error("The contact request could not be verified.");
+  return data.request;
+}
 
 export async function decideSellerContactRequest(id: string, input: ContactReviewDecisionInput) {
   const requestId = contactRequestId.parse(id);

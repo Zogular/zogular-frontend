@@ -6,9 +6,7 @@ import type { z } from "zod";
 import { buildBackendUrl } from "@/services/admin/backend-session";
 import { ADMIN_SESSION_COOKIE } from "@/services/admin/session-cookie";
 import {
-  contactRequestId,
   contactReviewCapabilityResponse,
-  contactReviewDetailResponse,
   contactReviewEndpoint,
   contactReviewPageSize,
   contactReviewQueueResponse,
@@ -53,15 +51,6 @@ export async function readContactReviewQueue(status: ContactReviewStatus, page: 
   const { requests, pagination } = result.value.data;
   if (pagination.page !== page || (pagination.hasNextPage && requests.length !== contactReviewPageSize) ||
       new Set(requests.map(({ id }) => id)).size !== requests.length || requests.some((row) => row.status !== status)) {
-    return { kind: "unavailable" } as const;
-  }
-  return result;
-}
-
-export async function readContactReviewDetail(id: string) {
-  if (!contactRequestId.safeParse(id).success) return { kind: "missing" } as const;
-  const result = await readContactReview(`${contactReviewEndpoint}/${id}`, contactReviewDetailResponse);
-  if (result.kind === "ready" && result.value.data.request.id !== id.toLowerCase()) {
     return { kind: "unavailable" } as const;
   }
   return result;
