@@ -10,6 +10,7 @@ import { ApiError, resetApiClientSecurityStateForTests } from "@/services/api";
 import { storeAuthSession, clearStoredAuthSession } from "@/services/auth-session";
 import { cancelBuyerOrder, getInvoiceById, OrderContractError, parseBuyerCanCancel } from "@/services/orders";
 import type { BackendOrder, BackendOrderStatus } from "@/types/backend-order";
+import { containAuditNetwork } from "./helpers/ui-audit-checks";
 
 const FRONTEND_PORT = 3324;
 const BACKEND_PORT = 3325;
@@ -488,6 +489,9 @@ test.describe("buyer order cancellation browser acceptance", () => {
   test.skip(!runBrowserSuite, "BUYER_CANCEL_BASE_URL is required for installed-Chrome acceptance.");
   test.describe.configure({ mode: "serial", timeout: 120_000 });
   test.use({ serviceWorkers: "block", channel: "chrome" });
+  test.beforeEach(async ({ context }) => {
+    await containAuditNetwork(context, [FRONTEND_ORIGIN]);
+  });
 
   let backendServer: http.Server | null = null;
   let frontendProcess: ChildProcess | null = null;
@@ -507,7 +511,7 @@ test.describe("buyer order cancellation browser acceptance", () => {
     | "conflict409-still-eligible"
     | "ambiguous500-cancelled"
     | "ambiguous500-refunded"
-    | "ambiguous500-pending"
+    | "ambiguous502-pending"
     | "delayed-success" = "success";
   let forceGetUnauthorized = false;
   let cancelPostCount = 0;
@@ -723,8 +727,10 @@ test.describe("buyer order cancellation browser acceptance", () => {
           res.writeHead(500).end(JSON.stringify({ status: "error", message: "Temporary gateway error" }));
           return;
         }
-        if (cancelOutcome === "ambiguous500-pending") {
-          res.writeHead(500).end(JSON.stringify({ status: "error", message: "Temporary gateway error" }));
+        if (cancelOutcome === "ambiguous502-pending") {
+          res.writeHead(502, { "Cache-Control": "private, no-store" }).end(JSON.stringify({
+            status: "fail", message: "We could not confirm whether your order was cancelled.",
+          }));
           return;
         }
 
@@ -921,18 +927,22 @@ test.describe("buyer order cancellation browser acceptance", () => {
     await expect(page.getByText("This order is marked as refunded.")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Order marked refunded", exact: true })).toBeVisible();
 
-    // Ambiguous 500 -> still PENDING -> locks retransmission + Check order status GET-only
+    // An ambiguous proxy outcome must reconcile by GET without replaying the write.
     resetFixtureState();
     await page.goto(`${FRONTEND_ORIGIN}/account/orders/ord-2`, { waitUntil: "networkidle" });
-    cancelOutcome = "ambiguous500-pending";
+    cancelOutcome = "ambiguous502-pending";
+    const getsBeforeUncertain = getOrderCount;
     await page.getByRole("button", { name: "Cancel order" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Confirm cancellation" }).click();
+    await expect(page.getByText(/could not confirm whether your cancellation completed/i)).toBeVisible();
     await expect(page.getByRole("button", { name: "Cancel order" })).toHaveCount(0);
     const checkStatusButton = page.getByRole("button", { name: "Check order status" });
     await expect(checkStatusButton).toBeVisible();
 
     const postsBeforeCheck = cancelPostCount;
     const getsBeforeCheck = getOrderCount;
+    expect(postsBeforeCheck).toBe(1);
+    expect(getsBeforeCheck).toBe(getsBeforeUncertain + 1);
     ordersById["ord-2"] = { ...ordersById["ord-2"], status: "CANCELLED", buyerActions: { canCancel: false } };
     await checkStatusButton.click();
     await expect(page.getByText("Order cancellation was confirmed.")).toBeVisible();
