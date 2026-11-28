@@ -216,6 +216,15 @@ test("Campaign queued write aborted during CSRF preparation never dispatches", a
 
 test("Campaign proxy guards only the four write routes and keeps request/response policy", async () => {
   const prefix = ["admin", "content", "homepage-banners"];
+  const previousAdminUrl = process.env.ADMIN_API_URL;
+  const previousPublicUrl = process.env.NEXT_PUBLIC_API_URL;
+  const previousInternalUrl = process.env.INTERNAL_BACKEND_URL;
+  const adminOrigin = "http://127.0.0.1:1";
+  const publicOrigin = "http://127.0.0.1:2";
+  process.env.ADMIN_API_URL = adminOrigin + "/api/v1";
+  process.env.NEXT_PUBLIC_API_URL = publicOrigin + "/api/v1";
+  delete process.env.INTERNAL_BACKEND_URL;
+  const fixtureCookies = "zogular_admin_session=fixture-admin; accessToken=fixture-buyer; refreshToken=fixture-refresh";
   const cases = [
     ["POST", prefix, true],
     ["PATCH", [...prefix, campaignId], true],
@@ -230,7 +239,8 @@ test("Campaign proxy guards only the four write routes and keeps request/respons
     ["GET", ["content", "homepage-banner"], false],
   ] as const;
   let expectedGuard = false;
-  const fetchMock = installFetchMock((_url, init) => {
+  const fetchMock = installFetchMock((url, init) => {
+    if (url.pathname === "/api/v1/auth/csrf-token") return jsonResponse({ status: "fail" }, 503);
     expect(init.redirect).toBe(expectedGuard ? "error" : undefined);
     expect(init.cache).toBe("no-store");
     return jsonResponse({ status: "success" }, 200, {
@@ -246,7 +256,7 @@ test("Campaign proxy guards only the four write routes and keeps request/respons
       const start = fetchMock.calls.length;
       const response = await handlers[method](new Request(`http://localhost/api/backend/${segments.join("/")}?fixture=1`, {
         method,
-        headers: { Cookie: "_csrf=fixture-cookie; zogular_admin_session=fixture-admin", "X-CSRF-Token": "fixture-csrf", [campaignActorHeader]: campaignActor },
+        headers: { Cookie: "_csrf=fixture-cookie; " + fixtureCookies, "X-CSRF-Token": "fixture-csrf", [campaignActorHeader]: campaignActor },
         ...(method === "GET" ? {} : { body: "{}" }),
       }), { params: Promise.resolve({ path: [...segments] }) });
       expect(response.status).toBe(200);
@@ -255,16 +265,39 @@ test("Campaign proxy guards only the four write routes and keeps request/respons
       expect(response.headers.has(campaignActorHeader)).toBe(false);
       const [call] = fetchMock.calls.slice(start);
       expect(fetchMock.calls).toHaveLength(start + 1);
+      const usesAdminOrigin = segments[0] === "admin" || guarded;
+      expect(new URL(call.url).origin).toBe(usesAdminOrigin ? adminOrigin : publicOrigin);
       expect(new URL(call.url).pathname.endsWith(`/${segments.join("/")}`)).toBe(true);
       expect(new URL(call.url).search).toBe("?fixture=1");
       expect(call.method).toBe(method);
       expect(call.headers.get("authorization")).toBe("Bearer fixture-admin");
       expect(call.headers.get("x-csrf-token")).toBe(method === "GET" ? null : "fixture-csrf");
       expect(call.headers.get("cookie")).toContain("_csrf=fixture-cookie");
+      expect(call.headers.get("cookie")?.includes("accessToken=")).toBe(!usesAdminOrigin);
+      expect(call.headers.get("cookie")?.includes("refreshToken=")).toBe(!usesAdminOrigin);
       expect(call.headers.get(campaignActorHeader)).toBe(guarded ? campaignActor : null);
     }
+
+    const segments = ["ADMIN", "Content", "Homepage-Banners", campaignId, "Pause"];
+    const start = fetchMock.calls.length;
+    const denied = await proxyPost(new Request("http://localhost/api/backend/" + segments.join("/"), {
+      method: "POST",
+      headers: { Cookie: fixtureCookies, [campaignActorHeader]: campaignActor },
+      body: "{}",
+    }), { params: Promise.resolve({ path: segments }) });
+    expect(denied.status).toBe(503);
+    const preparation = fetchMock.calls.slice(start);
+    expect(preparation.map(({ method, url }) => ({ method, url })))
+      .toEqual([{ method: "GET", url: adminOrigin + "/api/v1/auth/csrf-token" }]);
+    expect(preparation[0].headers.get("cookie")).toBe("zogular_admin_session=fixture-admin");
   } finally {
     fetchMock.restore();
+    if (previousAdminUrl === undefined) delete process.env.ADMIN_API_URL;
+    else process.env.ADMIN_API_URL = previousAdminUrl;
+    if (previousPublicUrl === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+    else process.env.NEXT_PUBLIC_API_URL = previousPublicUrl;
+    if (previousInternalUrl === undefined) delete process.env.INTERNAL_BACKEND_URL;
+    else process.env.INTERNAL_BACKEND_URL = previousInternalUrl;
   }
 });
 

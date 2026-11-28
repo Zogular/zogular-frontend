@@ -231,7 +231,8 @@ async function handler(request: Request, context: RouteContext) {
   // Determine whether this is a public auth endpoint
   const routePath = path.join("/");
   const isPublicAuth = PUBLIC_AUTH_PATHS.has(routePath);
-  const isAdminBackendPath = routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
+  const campaignWrite = isCampaignWrite(method, path);
+  const isAdminBackendPath = campaignWrite || routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
 
   // Strip expired auth cookies for public routes to prevent
   // "jwt expired" errors on routes that don't need authentication.
@@ -277,7 +278,6 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const campaignWrite = isCampaignWrite(method, path);
   if (campaignWrite) {
     const expectedActor = request.headers.get("X-Campaign-Expected-Actor");
     // Backend validates the client-captured actor, including missing or coalesced duplicate values.
