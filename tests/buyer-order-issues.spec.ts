@@ -87,12 +87,17 @@ test("proxy does not follow issue redirects and does not cache issue responses",
     expect(submitted.headers.get("Location")).toBeNull();
     expect(await submitted.json()).toEqual({ status: "fail",
       message: "We couldn't confirm that your issue was submitted. Check its status before trying again." });
-    expect(forwarded).toEqual(["GET", "POST"]);
+    const failedRead = await proxyGet(new Request(url), { params: Promise.resolve({ path: segments }) });
+    expect(failedRead.status).toBe(502);
+    expect(failedRead.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(failedRead.headers.get("Location")).toBeNull();
+    expect(await failedRead.json()).toEqual({ status: "fail", message: "We couldn't check your issue status. Please try again." });
+    expect(forwarded).toEqual(["GET", "POST", "GET"]);
   }, async (input, init) => {
     expect(new URL(String(input)).pathname).toBe(`/api/v1/${segments.join("/")}`);
     expect(init?.redirect).toBe("error");
     forwarded.push(init?.method ?? "GET");
-    if (init?.method === "POST") throw new TypeError("Private upstream redirect diagnostic");
+    if (forwarded.length > 1) throw new TypeError("Private upstream redirect diagnostic");
     return envelope(null);
   })();
 });
