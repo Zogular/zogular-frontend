@@ -645,7 +645,11 @@ export default function AdminProductsPage() {
 
       {process.env.NEXT_PUBLIC_PRODUCT_LISTING_REVISIONS_ENABLED === "true" &&
         adminIdentityHasPermission(identity, "view_all_products") && (
-          <AdminListingRevisionQueue canDecide={canModerate} />
+          <AdminListingRevisionQueue
+            // Remount the queue on an authority change, aborting reads and dropping unsubmitted decisions.
+            key={JSON.stringify([identity.id, identity.claims.role, [...identity.claims.permissions].sort()])}
+            canDecide={canModerate}
+          />
         )}
     </div>
   );

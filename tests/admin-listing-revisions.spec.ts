@@ -32,6 +32,60 @@ async function prepare(context: BrowserContext) {
   return origin;
 }
 
+test("an in-place admin identity change clears the previous review and requires fresh confirmation", async ({ context, page }) => {
+  test.skip(process.env.A5_SYNTHETIC_IDENTITY_REFRESH !== "1", "Requires two synthetic reviewer identities.");
+  const app = await prepare(context);
+  let queueReads = 0;
+  let detailReads = 0;
+  let writes = 0;
+  await page.route((url) => url.origin === app && url.pathname === queue, (route) => {
+    queueReads++;
+    return route.fulfill({ json: { status: "success", data: { items: [{ ...entry, product: {
+      title: product.title, listingVersion: product.listingVersion,
+    } }], nextCursor: null } } });
+  });
+  await page.route((url) => url.origin === app && url.pathname === detail, (route) => {
+    detailReads++;
+    return route.fulfill({ json: { status: "success", data: { product, revision } } });
+  });
+  await page.route((url) => url.origin === app && url.pathname === `${detail}/decisions`, (route) => {
+    writes++;
+    return route.fulfill({ status: 403, json: { status: "fail" } });
+  });
+  await page.goto(`${app}/admin/products`);
+  await expect(page.getByRole("button", { name: "Open admin profile for Synthetic Reviewer", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Review revision" }).click();
+  const dialog = page.getByRole("dialog", { name: "Review listing revision" });
+  const confirmation = dialog.getByRole("checkbox", { name: "Confirm applying the proposed values to the listing" });
+  const approval = dialog.getByRole("button", { name: "Approve revision" });
+  const reason = dialog.getByLabel("Reason for requesting changes");
+  await confirmation.check();
+  await reason.fill("First admin's unsubmitted reason.");
+  await expect(approval).toBeEnabled();
+
+  const documentIdentity = await page.evaluate(() => performance.timeOrigin);
+  const queuesBefore = queueReads;
+  const detailsBefore = detailReads;
+  await context.addCookies([{ name: "zogular_admin_session", value: "a5-fixture-second-reviewer", url: app }]);
+  // The installed Next test runtime exposes its client router for an RSC refresh without a document reload.
+  await page.evaluate(() => {
+    const runtime = window as Window & { next?: { router?: { refresh(): void } } };
+    if (!runtime.next?.router) throw new Error("The fixture requires an App Router refresh.");
+    runtime.next.router.refresh();
+  });
+  // The previous modal can make the underlying shell aria-hidden until the queue remounts.
+  await expect(page.locator('button[aria-label="Open admin profile for Synthetic Second Reviewer"]')).toBeAttached();
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentIdentity);
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => queueReads).toBeGreaterThan(queuesBefore);
+  await page.getByRole("button", { name: "Review revision" }).click();
+  await expect(confirmation).not.toBeChecked();
+  await expect(reason).toHaveValue("");
+  await expect(approval).toBeDisabled();
+  expect(detailReads).toBeGreaterThan(detailsBefore);
+  expect(writes).toBe(0);
+});
+
 for (const { width, status, stale } of [
   { width: 390, status: 409, stale: true },
   { width: 1440, status: 409, stale: true },
