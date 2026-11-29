@@ -1,4 +1,5 @@
 import { expect, test, type BrowserContext, type Page, type Route } from "@playwright/test";
+import { reviewPayload } from "./helpers/seller-review-fixture";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
@@ -96,6 +97,8 @@ test.beforeAll(async () => {
         ? path.join(repoRoot, "node_modules", "next", "dist", "bin", "next")
         : require.resolve("next/dist/bin/next"),
       "start",
+      "-H",
+      "127.0.0.1",
       "-p",
       String(BROWSER_PORT),
     ],
@@ -121,79 +124,6 @@ test.afterEach(() => {
   globalThis.fetch = originalFetch;
   resetApiClientSecurityStateForTests();
 });
-
-function reviewPayload() {
-  return {
-    status: "success",
-    data: {
-      application: {
-        id: "11111111-1111-4111-8111-111111111111",
-        userId: "22222222-2222-4222-8222-222222222222",
-        sellerType: "REGISTERED_BUSINESS",
-        status: "SUBMITTED",
-        ownerFullName: "Ada Seller",
-        storeName: "Ada Market",
-        legalBusinessName: "Ada Market Limited",
-        businessAddress: "Plot 10, Cairo Road",
-        district: "Lusaka",
-        businessPhone: "+260970000001",
-        businessEmail: "seller@example.test",
-        productCategories: ["Computing"],
-        nrcNumber: "123456/78/9",
-        pacraNumber: "PACRA-123",
-        tpin: "1000000000",
-        payoutMode: "MOBILE_MONEY",
-        momoProvider: "MTN",
-        momoPhone: "+260970000001",
-        momoAccountName: "Ada Seller",
-        bankName: null,
-        bankAccountNumber: null,
-        bankAccountName: null,
-        bankBranch: null,
-        submittedAt: "2026-08-29T08:30:00.000Z",
-        reviewedAt: null,
-        rejectionReason: null,
-        adminNotes: null,
-        needsInfoReason: null,
-        createdAt: "2026-08-29T08:00:00.000Z",
-        updatedAt: "2026-08-29T09:00:00.000Z",
-        account: {
-          id: "22222222-2222-4222-8222-222222222222",
-          firstName: "Ada",
-          lastName: "Seller",
-          email: "seller@example.test",
-          telephone: "+260970000001",
-          role: "SELLER",
-        },
-      },
-      review: {
-        capabilities: {
-          canManageStatus: true,
-          canViewSensitiveFields: true,
-          availableActions: ["APPROVE", "GRANT_PROVISIONAL", "REQUEST_INFO", "REJECT"],
-        },
-        evidence: {
-          emailVerified: true,
-          phoneVerified: true,
-          accountActive: true,
-          documents: { NRC_FRONT: true, NRC_BACK: true, SHOP_PHOTO: true, PACRA_DOCUMENT: true },
-          payoutDestinationAvailable: true,
-        },
-        history: [{
-          id: "33333333-3333-4333-8333-333333333333",
-          action: "INFORMATION_REQUESTED",
-          previousStatus: "SUBMITTED",
-          newStatus: "NEEDS_INFO",
-          timestamp: "2026-08-29T08:45:00.000Z",
-          actorId: "44444444-4444-4444-8444-444444444444",
-          actorDisplayName: "Review Admin",
-          actorRole: "SUPER_ADMIN",
-          reason: "Confirm the shop address.",
-        }],
-      },
-    },
-  };
-}
 
 test("strictly parses the approved detail, capabilities, evidence, and history envelope", () => {
   const parsed = parseSellerReviewResponse(reviewPayload());
