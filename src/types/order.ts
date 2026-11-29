@@ -33,6 +33,7 @@ export interface OrderPage {
 }
 
 export interface InvoiceItem {
+  orderItemId?: string;
   productId: string;
   slug?: string;
   image?: string;

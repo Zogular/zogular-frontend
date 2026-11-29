@@ -165,6 +165,13 @@ function isSupportReplyPost(method: string, path: string[]): boolean {
     isOpaqueSegment(ticketId);
 }
 
+function isBuyerOrderIssue(method: string, path: string[]): boolean {
+  if (path.length !== 5 || (method !== "GET" && method !== "HEAD" && method !== "POST")) return false;
+  const [area, orderId, items, lineId, issues] = path;
+  return /^orders$/i.test(area) && isOpaqueSegment(orderId) && /^items$/i.test(items)
+    && isOpaqueSegment(lineId) && /^issues$/i.test(issues);
+}
+
 function isListingRevisionWrite(method: string, path: string[]): boolean {
   const [area, resource, productId, revisions, action, target, suffix] = path;
   if (!/^products$/i.test(resource) || !/^listing-revisions$/i.test(revisions) || !isOpaqueSegment(productId)) {
@@ -240,7 +247,8 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const buyerOrderIssue = isBuyerOrderIssue(method, path);
+  const rejectRedirect = supportReply || listingRevisionWrite || buyerOrderIssue;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -252,6 +260,12 @@ async function handler(request: Request, context: RouteContext) {
     });
   } catch (error) {
     if (!rejectRedirect) throw error;
+    if (buyerOrderIssue) {
+      return NextResponse.json({ status: "fail", message: method === "POST"
+        ? "We couldn't confirm that your issue was submitted. Check its status before trying again."
+        : "We couldn't check your issue status. Please try again." },
+      { status: 502, headers: { "Cache-Control": "private, no-store" } });
+    }
     return NextResponse.json(
       { status: "fail", message: supportReply
         ? "We could not confirm whether your reply was sent."
@@ -262,8 +276,8 @@ async function handler(request: Request, context: RouteContext) {
 
   const responseHeaders = buildResponseHeaders(backendResponse);
   // Upstream fetch caching does not govern storage of the browser-facing identity response.
-  if ((method === "GET" || method === "HEAD") && path.length === 2
-      && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me") {
+  if (buyerOrderIssue || ((method === "GET" || method === "HEAD") && path.length === 2
+      && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me")) {
     responseHeaders.set("Cache-Control", "private, no-store");
   }
 

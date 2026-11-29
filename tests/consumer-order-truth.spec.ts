@@ -83,6 +83,29 @@ async function withOrderFixture(rows: readonly (Omit<BackendOrder, "status"> & {
   }
 }
 
+test("invoice preserves only the actual server-issued order-line identity", async () => {
+  const lineId = "00000000-0000-4000-8000-000000000021";
+  const fixture = { ...recordedOrder, items: [
+    { ...recordedOrder.items[0], id: lineId },
+    { ...recordedOrder.items[0], id: "bad-line-id" },
+  ] };
+  await withOrderFixture([fixture], async () => {
+    const invoice = await getInvoiceById(fixture.id);
+    expect(invoice.items[0]).toMatchObject({ orderItemId: lineId, productId: "product-fixture" });
+    expect(invoice.items[1]).not.toHaveProperty("orderItemId");
+  });
+});
+
+test("invoice rejects a valid receipt returned for a different order", async () => {
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ data: { order: recordedOrder } });
+  try {
+    await expect(getInvoiceById("other-order")).rejects.toBeInstanceOf(OrderContractError);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
 test("the real list and detail adapters preserve both backend terminal states and recorded amounts", async () => {
   const cancelledOrder = { ...recordedOrder, id: "cancelled-fixture", status: "CANCELLED" };
   await withOrderFixture([recordedOrder, cancelledOrder], async () => {
