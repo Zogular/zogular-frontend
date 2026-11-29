@@ -890,6 +890,7 @@ export async function duplicateSellerProduct(
     method: "POST",
     body: JSON.stringify({}),
     csrf: true,
+    noAutoReplay: true,
   });
 
   const sourceEnrichment = readSellerProductEnrichment(sourceProduct.id);

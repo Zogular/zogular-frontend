@@ -106,6 +106,7 @@ export function SellerProductsToolbar({
 
   return (
     <CollectionToolbar
+      stackSearchOnMobile
       search={(
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" aria-hidden="true" />
@@ -113,7 +114,7 @@ export function SellerProductsToolbar({
             type="search"
             value={searchQuery}
             onChange={(event) => onSearchQueryChange(event.target.value)}
-            placeholder="Search products, ID, or brand"
+            placeholder="Search products"
             aria-label="Search seller products"
             className="h-9 rounded-lg border-zinc-200 bg-zinc-50 pl-9 text-base font-medium shadow-none focus-visible:ring-[#009E49] sm:text-sm"
           />

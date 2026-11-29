@@ -87,6 +87,56 @@ test.beforeEach(() => {
   resetApiClientSecurityStateForTests();
 });
 
+for (const { method, segments, query, status, upstreamCache } of [
+  { method: "GET", segments: ["user", "me"], query: "", status: 200, upstreamCache: null },
+  { method: "GET", segments: ["user", "me"], query: "", status: 401, upstreamCache: "public, max-age=600" },
+  { method: "GET", segments: ["UsEr", "Me"], query: "?view=summary", status: 403, upstreamCache: "max-age=120" },
+  { method: "HEAD", segments: ["user", "me"], query: "", status: 200, upstreamCache: "public, max-age=600" },
+]) {
+  test(`identity proxy preserves ${method} ${status} while explicitly prohibiting caching`, async () => {
+    const payload = status === 200 ? authSuccess() : { status: "fail", message: "Authentication required" };
+    const cookies = ["fixture_marker=1; Path=/; HttpOnly", "fixture_aux=2; Path=/"];
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname.toLowerCase()).toBe("/api/v1/user/me");
+      expect(url.search).toBe(query);
+      expect(init.cache).toBe("no-store");
+      expect(new Headers(init.headers).get("cookie")).toBe("fixture_session=synthetic");
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (upstreamCache) headers.set("Cache-Control", upstreamCache);
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return new Response(method === "HEAD" ? null : JSON.stringify(payload), { status, headers });
+    });
+
+    try {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}${query}`, {
+        method, headers: { Cookie: "fixture_session=synthetic" },
+      }), { params: Promise.resolve({ path: segments }) });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-type")).toBe("application/json");
+      expect(response.headers.getSetCookie()).toEqual(cookies);
+      expect(await response.text()).toBe(method === "HEAD" ? "" : JSON.stringify(payload));
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(fetchMock.calls).toHaveLength(1);
+    } finally {
+      fetchMock.restore();
+    }
+  });
+}
+
+test("identity response cache policy does not affect neighboring or unrelated GET routes", async () => {
+  const fetchMock = installFetchMock(() => jsonResponse({ status: "success" }));
+  try {
+    for (const segments of [["user", "me", "preferences"], ["categories"]]) {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}`), {
+        params: Promise.resolve({ path: segments }),
+      });
+      expect(response.headers.get("cache-control")).toBeNull();
+    }
+  } finally {
+    fetchMock.restore();
+  }
+});
+
 test("login explicitly obtains and sends CSRF before the backend login request", async () => {
   const fetchMock = installFetchMock((url, init) => {
     if (url.pathname.endsWith("/auth/csrf-token")) {
@@ -359,9 +409,64 @@ test("only the seller contact submission refuses redirect replay at this endpoin
     });
     const read = await proxyGet(supportProxyRequest("GET", path), { params: Promise.resolve({ path }) });
     expect(read.status).toBe(200);
+    expect(read.headers.get("cache-control")).toBe("private, no-store");
     expect(fetchMock.calls.map(({ method }) => method)).toEqual(["POST", "GET"]);
   } finally {
     fetchMock.restore();
+  }
+});
+
+test("seller contact replies stay private on success, denial, conflict and local failure", async () => {
+  const path = ["vendor", "settings", "me", "business-contact-requests"];
+  const context = { params: Promise.resolve({ path }) };
+  for (const status of [201, 403, 409]) {
+    const upstream = installFetchMock(() => jsonResponse({ status: "fixture" }, status));
+    try {
+      const response = await proxyPost(supportProxyRequest("POST", path), context);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(upstream.calls).toHaveLength(1);
+    } finally {
+      upstream.restore();
+    }
+  }
+
+  const unavailable = installFetchMock(() => { throw new TypeError("private fixture diagnostic"); });
+  try {
+    const read = await proxyGet(supportProxyRequest("GET", path), context);
+    expect(read.status).toBe(502);
+    expect(read.headers.get("cache-control")).toBe("private, no-store");
+    expect(await read.json()).toEqual({ status: "fail", message: "Your contact requests could not be loaded." });
+    const unprepared = new Request("http://localhost/api/backend/" + path.join("/"), { method: "POST" });
+    const response = await proxyPost(unprepared, context);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(unavailable.calls.map(({ method }) => method)).toEqual(["GET", "GET"]);
+  } finally {
+    unavailable.restore();
+  }
+});
+
+test("seller contact detail is private without changing redirects on neighboring requests", async () => {
+  const detail = ["vendor", "settings", "me", "business-contact-requests", "fixture-request"];
+  const outside = [...detail, "other"];
+  const upstream = installFetchMock((url, init) => {
+    expect(init.redirect).toBeUndefined();
+    return jsonResponse({ status: "fixture" }, url.pathname.endsWith("/other") ? 200 : 404);
+  });
+  try {
+    for (const [path, method, handler, status, expectedCache] of [
+      [detail, "GET", proxyGet, 404, "private, no-store"],
+      [detail, "POST", proxyPost, 404, "private, no-store"],
+      [outside, "GET", proxyGet, 200, null],
+    ] as const) {
+      const response = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe(expectedCache);
+    }
+    expect(upstream.calls.map(({ method }) => method)).toEqual(["GET", "POST", "GET"]);
+  } finally {
+    upstream.restore();
   }
 });
 
