@@ -231,16 +231,20 @@ async function expectOrderList(page: Page, count = 1) {
   await expect(orderDetailsLink(page)).toHaveAttribute("href", detailPath);
 }
 
-async function expectReceipt(page: Page) {
+async function expectReceipt(page: Page, media: "screen" | "print" = "screen") {
   await expect(page).toHaveURL(detailPath);
   await expect(page.getByRole("main")).toHaveCount(1);
   await expect(page.getByRole("heading", { name: "RECEIPT", exact: true })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("heading", { name: "Zogular", exact: true })).toBeVisible();
+  await expect(page.getByRole("main")).not.toContainText("Plot 45, Cairo Road");
   await expect(page.getByText(`#${order.orderNumber}`, { exact: true })).toBeVisible();
   await expect(page.getByText("Fixture Desk Lamp", { exact: true })).toBeVisible();
   await expect(page.getByText("Fixture delivery address", { exact: false })).toBeVisible();
   await expect(page.getByText("Delivery Fee (Due Now)", { exact: true })).toBeVisible();
   await expect(page.getByText("Cash Due on Delivery", { exact: true })).toBeVisible();
-  await expect(page.getByText("Official payment status is pending.")).toBeVisible();
+  const pending = page.getByText("Official payment status is pending.");
+  if (media === "print") await expect(pending).toBeHidden();
+  else await expect(pending).toBeVisible();
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -311,6 +315,7 @@ for (const viewport of viewports) {
     test.use({ viewport });
 
     test("verified buyer can open an order receipt and return to the list", async ({ page, orderFixture }, testInfo) => {
+      await page.addInitScript(() => { window.print = () => { document.documentElement.dataset.printInvoked = "true"; }; });
       orderFixture.listCount = fullListCount;
       await page.goto(ordersPath);
       await expectOrderList(page, fullListCount);
@@ -336,6 +341,12 @@ for (const viewport of viewports) {
           const print = page.getByRole("button", { name: "View / Print Receipt", exact: true });
           await auditAction(back);
           await auditAction(print);
+          await print.click();
+          await expect(page.locator("html")).toHaveAttribute("data-print-invoked", "true");
+          await page.emulateMedia({ media: "print" });
+          await expectReceipt(page, "print");
+          await expect(print).toBeHidden();
+          await page.emulateMedia({ media: "screen" });
           await followLinkWithKeyboard(page, back, ordersPath);
         } else {
           await page.goBack();
