@@ -286,7 +286,13 @@ async function handler(request: Request, context: RouteContext) {
   }
 
   const responseHeaders = buildResponseHeaders(backendResponse);
-  if (contactReview) responseHeaders.set("Cache-Control", "private, no-store");
+  // Upstream fetch caching does not govern storage of the browser-facing identity response.
+  const identityRead = (method === "GET" || method === "HEAD") && path.length === 2
+      && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me";
+  if (contactReview || identityRead) {
+    responseHeaders.set("Cache-Control", "private, no-store");
+  }
+
   return new NextResponse(backendResponse.body, {
     status: backendResponse.status,
     statusText: backendResponse.statusText,

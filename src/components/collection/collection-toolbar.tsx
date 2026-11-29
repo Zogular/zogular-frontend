@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 interface CollectionToolbarProps {
   className?: string;
   search: ReactNode;
+  stackSearchOnMobile?: boolean;
   resultContext?: ReactNode;
   desktopControls?: ReactNode;
   mobileFilters?: ReactNode;
@@ -14,6 +15,7 @@ interface CollectionToolbarProps {
 export function CollectionToolbar({
   className,
   search,
+  stackSearchOnMobile = false,
   resultContext,
   desktopControls,
   mobileFilters,
@@ -25,8 +27,10 @@ export function CollectionToolbar({
       aria-label="Collection controls"
       className={cn("rounded-2xl border border-zinc-200/80 bg-white p-3 shadow-sm", className)}
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <div className="min-w-0 flex-1">{search}</div>
+      <div className={cn("flex min-w-0 items-center gap-2", stackSearchOnMobile && "flex-wrap sm:flex-nowrap")}>
+        <div className={cn("min-w-0", stackSearchOnMobile ? "flex-none basis-full sm:flex-1" : "flex-1")}>
+          {search}
+        </div>
         <div className="xl:hidden">{mobileFilters}</div>
         <div className="shrink-0">{viewControl}</div>
       </div>

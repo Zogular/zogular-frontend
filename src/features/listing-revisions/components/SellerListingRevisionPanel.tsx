@@ -132,7 +132,9 @@ export function SellerListingRevisionPanel({ product, backHref, canSubmit, selle
 
   return (
     <section aria-labelledby="listing-revision-heading" className="mx-auto max-w-3xl space-y-4">
-      <Button asChild variant="ghost" size="sm"><Link href={backHref}><ArrowLeft /> Back to listing</Link></Button>
+      <Button asChild variant="ghost" size="sm">
+        <Link href={backHref}><ArrowLeft aria-hidden="true" /> {backHref.split(/[?#]/, 1)[0] === "/seller/products" ? "Back to products" : "Back to listing"}</Link>
+      </Button>
       <h1 id="listing-revision-heading" className="text-xl font-semibold">Listing revision</h1>
       {load.kind === "loading" && <p role="status">Loading listing revision…</p>}
       {load.kind === "error" && <div className="space-y-2">
