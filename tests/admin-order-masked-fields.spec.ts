@@ -211,7 +211,8 @@ for (const width of [320, 1440]) {
 
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
-      await openOrder.click();
+      await expect(openOrder).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect(apply).toBeDisabled();
       await expect(reference).toHaveValue("FIXTURE-STALE-DISPATCH");
       await reload.click();
@@ -239,6 +240,7 @@ for (const width of [320, 1440]) {
       if (width === 1440) {
         await expect(statusFilter).toHaveValue("CONFIRMED");
         await expect(queue.getByRole("button", { name: "Open order" })).toHaveCount(0);
+        await expect(statusFilter).toBeFocused();
         await expect(page.getByText("ZG-FIXTURE-001-OTHER", { exact: true })).toHaveCount(0);
       } else {
         // A later queue request can still return a snapshot older than the explicit reload.

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { AccountLoadErrorState } from "@/components/account/AccountLoadErrorState";
 import { BuyerOrderStatusBadge } from "@/components/account/BuyerOrderStatusBadge";
+import { BRAND } from "@/config/brand";
 import { SUPPORT_WHATSAPP_NUMBER, SUPPORT_CALL_NUMBER } from "@/config/support";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { appendNextPath } from "@/services/auth-intent";
@@ -184,12 +185,7 @@ export default function InvoicePage({
       <div className="@container/receipt rounded-3xl border border-zinc-200/60 bg-white p-6 shadow-sm sm:p-10 print:border-none print:shadow-none print:p-0">
         <div className="mb-8 flex flex-col justify-between gap-6 sm:flex-row">
           <div>
-            <h2 className="text-2xl font-black text-[#009E49]">Zogular</h2>
-            <p className="mt-1 text-sm text-zinc-500">
-              Plot 45, Cairo Road
-              <br />
-              Lusaka, Zambia
-            </p>
+            <h2 className="text-2xl font-black text-[#009E49]">{BRAND.name}</h2>
           </div>
 
           <div className="sm:text-right">

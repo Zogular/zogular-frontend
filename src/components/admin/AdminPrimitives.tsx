@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
@@ -165,6 +165,7 @@ export function AdminEmptyState({
 export function AdminDetailSheet({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   title,
   description,
   contentClassName,
@@ -174,6 +175,7 @@ export function AdminDetailSheet({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: ComponentProps<typeof SheetContent>["onCloseAutoFocus"];
   title: string;
   description: string;
   contentClassName?: string;
@@ -185,6 +187,7 @@ export function AdminDetailSheet({
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
+        onCloseAutoFocus={onCloseAutoFocus}
         className={cn(
           "w-full border-l border-white/40 bg-white/95 p-0 shadow-2xl shadow-zinc-950/20 backdrop-blur-2xl sm:max-w-xl",
           contained &&

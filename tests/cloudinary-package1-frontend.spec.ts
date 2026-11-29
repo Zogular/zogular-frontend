@@ -3,6 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { reviewPayload } from "./helpers/seller-review-fixture";
 import {
   isSupportedCloudinaryDeliveryType,
   uploadFileToCloudinary,
@@ -308,7 +309,11 @@ async function handleFixtureRequest(request: IncomingMessage, response: ServerRe
   }
 
   if (route === "/admin/vendor-applications/app-1" && method === "GET") {
-    writeJson(response, 200, vendorApplicationPayload());
+    const payload = reviewPayload();
+    payload.data.application.id = "app-1";
+    payload.data.application.storeName = "Fixture Shop";
+    payload.data.review.evidence.documents = { NRC_FRONT: true, NRC_BACK: false, SHOP_PHOTO: false, PACRA_DOCUMENT: false };
+    writeJson(response, 200, payload);
     return;
   }
 
@@ -426,7 +431,13 @@ function unexpectedDiagnostics(diagnostics: string[]) {
 }
 
 test.beforeAll(async () => {
-  if (BROWSER_QA_ENABLED) await startFixtureServer();
+  if (!BROWSER_QA_ENABLED) return;
+
+  const origin = new URL(APP_BASE_URL);
+  if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" || !origin.port || origin.origin !== APP_BASE_URL) {
+    throw new Error("Document preview browser QA requires an explicit HTTP loopback origin with a port.");
+  }
+  await startFixtureServer();
 });
 
 test.afterAll(async () => {
@@ -934,7 +945,16 @@ test.describe("browser QA for seller/admin document previews", () => {
       await expect(page.getByRole("dialog")).toContainText("NRC front");
       expect(fixtureState.accessRequests).toBe(1);
       expect(page.url()).not.toContain(STORED_DURABLE_URL);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await expect(viewButton).toBeFocused();
+
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("dialog")).toBeVisible();
+      expect(fixtureState.accessRequests).toBe(2);
       await page.getByRole("button", { name: /Close preview/i }).click();
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await expect(viewButton).toBeFocused();
 
       resetFixture("409");
       diagnostics.push("expected-access-console-status 409");
@@ -956,22 +976,19 @@ test.describe("browser QA for seller/admin document previews", () => {
     test(`admin document preview uses fresh access, suppresses duplicates, and handles permission states at ${viewport.width}px`, async ({ browser }, testInfo) => {
       resetFixture("delayed-success");
       const context = await browser.newContext({ viewport });
+      await context.addCookies([{ name: "zogular_admin_session", value: "admin-fixture", url: APP_BASE_URL, httpOnly: true }]);
       const page = await context.newPage();
       const diagnostics = await installBrowserDiagnostics(page);
-      await page.goto(`${APP_BASE_URL}/admin/login`);
-      await page.evaluate(() => {
-        document.cookie = "zogular_admin_session=admin-fixture; path=/; SameSite=Lax";
-      });
       await page.goto(`${APP_BASE_URL}/admin/sellers/app-1`);
       await expect(page.getByRole("heading", { name: /Fixture Shop/i })).toBeVisible();
 
-      const viewFull = page.getByRole("button", { name: /View full/i }).first();
-      await expect(viewFull).toBeVisible();
-      const box = await viewFull.boundingBox();
+      const viewDocument = page.getByRole("button", { name: "View", exact: true });
+      await expect(viewDocument).toBeVisible();
+      const box = await viewDocument.boundingBox();
       expect(box?.height).toBeGreaterThanOrEqual(44);
 
       try {
-        await viewFull.click();
+        await viewDocument.click();
         const openingButton = page.getByRole("button", { name: /Opening/i }).first();
         await expect(openingButton).toBeVisible();
         await openingButton.click({ force: true });
@@ -985,13 +1002,13 @@ test.describe("browser QA for seller/admin document previews", () => {
 
       resetFixture("403");
       diagnostics.push("expected-access-console-status 403");
-      await viewFull.focus();
+      await viewDocument.focus();
       await page.keyboard.press("Enter");
       await expect(page.getByText("You do not have access to view this document.")).toBeVisible();
 
       resetFixture("500");
       diagnostics.push("expected-access-console-status 500");
-      await viewFull.click();
+      await viewDocument.click();
       await expect(page.getByText("Document preview is not available right now. Please try again.")).toBeVisible();
       await expect(page.getByText(/SECRET|stack|policy/i)).toHaveCount(0);
 

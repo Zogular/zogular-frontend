@@ -87,6 +87,56 @@ test.beforeEach(() => {
   resetApiClientSecurityStateForTests();
 });
 
+for (const { method, segments, query, status, upstreamCache } of [
+  { method: "GET", segments: ["user", "me"], query: "", status: 200, upstreamCache: null },
+  { method: "GET", segments: ["user", "me"], query: "", status: 401, upstreamCache: "public, max-age=600" },
+  { method: "GET", segments: ["UsEr", "Me"], query: "?view=summary", status: 403, upstreamCache: "max-age=120" },
+  { method: "HEAD", segments: ["user", "me"], query: "", status: 200, upstreamCache: "public, max-age=600" },
+]) {
+  test(`identity proxy preserves ${method} ${status} while explicitly prohibiting caching`, async () => {
+    const payload = status === 200 ? authSuccess() : { status: "fail", message: "Authentication required" };
+    const cookies = ["fixture_marker=1; Path=/; HttpOnly", "fixture_aux=2; Path=/"];
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname.toLowerCase()).toBe("/api/v1/user/me");
+      expect(url.search).toBe(query);
+      expect(init.cache).toBe("no-store");
+      expect(new Headers(init.headers).get("cookie")).toBe("fixture_session=synthetic");
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (upstreamCache) headers.set("Cache-Control", upstreamCache);
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return new Response(method === "HEAD" ? null : JSON.stringify(payload), { status, headers });
+    });
+
+    try {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}${query}`, {
+        method, headers: { Cookie: "fixture_session=synthetic" },
+      }), { params: Promise.resolve({ path: segments }) });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-type")).toBe("application/json");
+      expect(response.headers.getSetCookie()).toEqual(cookies);
+      expect(await response.text()).toBe(method === "HEAD" ? "" : JSON.stringify(payload));
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(fetchMock.calls).toHaveLength(1);
+    } finally {
+      fetchMock.restore();
+    }
+  });
+}
+
+test("identity response cache policy does not affect neighboring or unrelated GET routes", async () => {
+  const fetchMock = installFetchMock(() => jsonResponse({ status: "success" }));
+  try {
+    for (const segments of [["user", "me", "preferences"], ["categories"]]) {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}`), {
+        params: Promise.resolve({ path: segments }),
+      });
+      expect(response.headers.get("cache-control")).toBeNull();
+    }
+  } finally {
+    fetchMock.restore();
+  }
+});
+
 test("login explicitly obtains and sends CSRF before the backend login request", async () => {
   const fetchMock = installFetchMock((url, init) => {
     if (url.pathname.endsWith("/auth/csrf-token")) {
