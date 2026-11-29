@@ -934,7 +934,16 @@ test.describe("browser QA for seller/admin document previews", () => {
       await expect(page.getByRole("dialog")).toContainText("NRC front");
       expect(fixtureState.accessRequests).toBe(1);
       expect(page.url()).not.toContain(STORED_DURABLE_URL);
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await expect(viewButton).toBeFocused();
+
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("dialog")).toBeVisible();
+      expect(fixtureState.accessRequests).toBe(2);
       await page.getByRole("button", { name: /Close preview/i }).click();
+      await expect(page.getByRole("dialog")).toBeHidden();
+      await expect(viewButton).toBeFocused();
 
       resetFixture("409");
       diagnostics.push("expected-access-console-status 409");
