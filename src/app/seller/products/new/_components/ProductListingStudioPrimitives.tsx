@@ -88,11 +88,11 @@ export function ProductListingStudioHeader({
   return (
     <div data-testid="product-listing-studio-header" className="sticky top-18 z-20 mb-5 -mx-4 flex items-center justify-between border-b border-white/60 bg-[#f4fbf6]/85 px-4 py-4 backdrop-blur-2xl md:mx-0 md:border-none md:bg-transparent md:px-0">
       <div className="flex items-center gap-3">
-        <Link href={backHref}>
-          <Button aria-label={isEditMode ? "Go back to product preview" : "Go back to products"} type="button" variant="ghost" size="icon" className="h-9 w-9 rounded-full border border-white/70 bg-white/80 text-zinc-600 shadow-sm hover:bg-white">
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
+        <Button asChild variant="ghost" size="icon" className="h-9 w-9 rounded-full border border-white/70 bg-white/80 text-zinc-600 shadow-sm hover:bg-white">
+          <Link href={backHref} aria-label={backHref.split(/[?#]/, 1)[0] === "/seller/products" ? "Go back to products" : "Go back to product preview"}>
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        </Button>
         <div>
           <p className="text-[11px] font-black uppercase tracking-[0.18em] text-[#009E49]">{isEditMode ? "Product Edit Studio" : "Product Launch Studio"}</p>
           <h1 className="text-xl font-black leading-tight tracking-tight text-zinc-950 md:text-2xl">{isEditMode ? "Edit Product" : "Add Product"}</h1>

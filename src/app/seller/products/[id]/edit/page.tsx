@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -17,12 +17,27 @@ import { isSellerProductNeedsChangesStatus } from "@/services/product-moderation
 import { ProductListingStudioForm } from "../../new/_components/ProductListingStudioForm";
 import { useSellerApplication } from "@/components/seller/SellerApplicationContext";
 import { hasSellerCapability } from "@/services/vendor-application";
+import { sanitizeInternalNextPath } from "@/services/auth-intent";
+import { getSellerSafeErrorMessage } from "@/lib/seller-error";
 
 export default function EditSellerProductPage() {
   const params = useParams<{ id: string }>();
-  const router = useRouter();
+  const searchParams = useSearchParams();
   const { application } = useSellerApplication();
   const productId = decodeURIComponent(params.id);
+  const returnTo = sanitizeInternalNextPath(searchParams.get("returnTo"));
+  const returnToProducts = returnTo?.split(/[?#]/, 1)[0] === "/seller/products" ? returnTo : null;
+  // Reset the editor before a different seller or product can render the previous form.
+  return <SellerProductEditor key={JSON.stringify([application?.id, application?.status, productId])}
+    application={application} productId={productId} returnToProducts={returnToProducts} />;
+}
+
+function SellerProductEditor({ application, productId, returnToProducts }: {
+  application: ReturnType<typeof useSellerApplication>["application"];
+  productId: string;
+  returnToProducts: string | null;
+}) {
+  const router = useRouter();
   const [product, setProduct] = useState<SellerProductListing | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -37,7 +52,9 @@ export default function EditSellerProductPage() {
       .then((item) => {
         if (mounted) setProduct(item);
       })
-      .catch((error) => toast.error(error instanceof Error ? error.message : "Product not found."))
+      .catch((error) => {
+        if (mounted) toast.error(getSellerSafeErrorMessage(error, "product-detail"));
+      })
       .finally(() => {
         if (mounted) setLoading(false);
       });
@@ -69,10 +86,10 @@ export default function EditSellerProductPage() {
     return (
       <div className="rounded-3xl border border-red-100 bg-red-50 p-6 text-center">
         <ShieldAlert className="mx-auto mb-3 h-8 w-8 text-red-500" />
-        <h1 className="text-lg font-black text-red-900">Product not found</h1>
-        <Link href="/seller/products">
-          <Button className="mt-4 rounded-xl">Back to Products</Button>
-        </Link>
+        <h1 className="text-lg font-black text-red-900">Could not open this product</h1>
+        <Button asChild className="mt-4 rounded-xl">
+          <Link href={returnToProducts ?? "/seller/products"}>Back to Products</Link>
+        </Button>
       </div>
     );
   }
@@ -111,7 +128,7 @@ export default function EditSellerProductPage() {
         </div>
       ) : null}
       <ProductListingStudioForm
-        backHref={`/seller/products/${product.id}`}
+        backHref={returnToProducts ?? `/seller/products/${product.id}`}
         initialProduct={product}
         mode="edit"
         canSubmitForReview={canSubmitProductForReview}
