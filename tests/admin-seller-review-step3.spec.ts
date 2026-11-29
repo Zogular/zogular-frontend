@@ -447,6 +447,63 @@ async function installSellerReviewRoutes(
 test.describe("Admin Seller Review Browser Acceptance", () => {
   const detailId = "11111111-1111-4111-8111-111111111111";
 
+  test("mobile review actions stay reachable without horizontal scrolling", async ({ browser }, testInfo) => {
+    const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 320, height: 568 } });
+    const networkViolations = await installNetworkContainment(context);
+    const page = await context.newPage();
+    const mutations: string[] = [];
+    await installSellerReviewRoutes(page, { initialStatus: "SUBMITTED", onMutation: (type) => mutations.push(type) });
+    await context.addCookies([{ name: "zogular_admin_session", value: "fixture-token", url: BROWSER_ORIGIN, httpOnly: true }]);
+    await page.goto(`${BROWSER_ORIGIN}/admin/sellers/${detailId}`);
+
+    const actions = page.getByRole("region", { name: "Seller review actions" });
+    const approve = actions.getByRole("button", { name: "Approve seller" });
+    const more = actions.getByRole("button", { name: "More review actions" });
+    await expect(approve).toBeVisible();
+    await expect(more).toBeVisible();
+    expect(await actions.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    const choices = page.getByRole("dialog", { name: "More review actions" });
+    await more.focus();
+    await page.keyboard.press("Enter");
+    await expect(choices).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(choices).toBeHidden();
+    await expect(actions.getByRole("button", { name: "Grant provisional access" })).toBeVisible();
+    await expect(page.locator('button[aria-label="More review actions"]')).toHaveAttribute("aria-expanded", "false");
+    await page.setViewportSize({ width: 320, height: 568 });
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await expect(choices).toBeHidden();
+
+    for (const [index, [label, title]] of [
+      ["Grant provisional access", "Grant provisional access"],
+      ["Request information", "Request more information"],
+      ["Reject application", "Reject application"],
+    ].entries()) {
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await expect(choices.getByRole("button")).toHaveCount(3);
+      await expect(choices.getByRole("button").first()).toBeFocused();
+      for (let tab = 0; tab < index; tab++) await page.keyboard.press("Tab");
+      const choice = choices.getByRole("button", { name: label, exact: true });
+      await expect(choice).toBeInViewport({ ratio: 1 });
+      await expect(choice).toBeFocused();
+      if (index === 0) await page.screenshot({ path: testInfo.outputPath("mobile-review-actions.png"), animations: "disabled" });
+      await page.keyboard.press("Enter");
+      const decision = page.getByRole("dialog", { name: title });
+      await expect(decision).toBeVisible();
+      await expect(choices).toBeHidden();
+      await expect.poll(() => decision.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(decision).toBeHidden();
+      await expect(more).toBeFocused();
+    }
+
+    expect(mutations).toEqual([]);
+    expect(networkViolations).toEqual([]);
+    await context.close();
+  });
+
   test("review detail renders truthful seller evidence, verification, and documents", async ({ browser }) => {
     const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 900 } });
     const networkViolations = await installNetworkContainment(context);
