@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { Suspense, useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   LifeBuoy, Search, Filter, MessageSquare, Clock, CheckCircle2,
   AlertCircle, ArrowLeft, AlertTriangle, Info, ShieldAlert,
@@ -14,7 +14,9 @@ import { getSellerSafeErrorMessage } from "@/lib/seller-error";
 
 // Import from our new service layer
 import { supportApi, SupportTicket, SupportStats, TicketStatus, TicketPriority } from "@/services/support";
-import { ContactSupportModal } from "@/app/seller/ContactSupportModal";
+import { ContactSupportModal, RefundSupportContext } from "@/app/seller/ContactSupportModal";
+import type { RefundSupportDraft } from "@/features/seller-support/lib/refund-support-context";
+import { getAuthSessionSnapshot } from "@/services/auth-session";
 
 // ============================================================================
 // LOGIC HELPERS & UI MAPS
@@ -70,6 +72,17 @@ export default function SellerSupportPage() {
   // Thread & Modal State (keyed by ticket ID so background completions never clobber another ticket)
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [isContactModalOpen, setIsContactModalOpen] = useState(false);
+  const contactOpen = useRef(false);
+  const [contactContext, setContactContext] = useState<{ draft: RefundSupportDraft; current: () => boolean; opener?: HTMLElement } | null>(null);
+  const [ticketCheck, setTicketCheck] = useState<"required" | "checking" | "loaded" | "failed" | null>(null);
+  const ticketCheckRequired = useRef(false);
+  const markUnconfirmed = useCallback(() => { ticketCheckRequired.current = true; setTicketCheck("required"); }, []);
+  const openOrderDraft = useCallback((draft: RefundSupportDraft, current: () => boolean, opener?: HTMLElement) => {
+    if (contactOpen.current || ticketCheckRequired.current || !current()) return;
+    contactOpen.current = true;
+    setContactContext({ draft, current, opener });
+    setIsContactModalOpen(true);
+  }, []);
   const [ticketDetailsById, setTicketDetailsById] = useState<Record<string, SupportTicket>>({});
   const [loadingTicketsById, setLoadingTicketsById] = useState<Record<string, boolean>>({});
   const [loadErrorsByTicket, setLoadErrorsByTicket] = useState<Record<string, string | null>>({});
@@ -110,6 +123,25 @@ export default function SellerSupportPage() {
       if (isMountedRef.current && requestSeq === listRequestSeqRef.current) {
         setLoading(false);
       }
+    }
+  }, []);
+
+  // Readback is not proof of non-commit; it never retries ticket creation or restores a submitted draft.
+  const checkCreatedTickets = useCallback(async () => {
+    contactOpen.current = false;
+    setIsContactModalOpen(false);
+    setContactContext(null);
+    setTicketCheck("checking");
+    const session = getAuthSessionSnapshot();
+    const request = ++listRequestSeqRef.current;
+    try {
+      const data = await supportApi.fetchTickets({ cache: "no-store" });
+      if (!isMountedRef.current || session !== getAuthSessionSnapshot() || request !== listRequestSeqRef.current) return;
+      setTickets(data);
+      ticketCheckRequired.current = false;
+      setTicketCheck("loaded");
+    } catch {
+      if (isMountedRef.current && session === getAuthSessionSnapshot() && request === listRequestSeqRef.current) setTicketCheck("failed");
     }
   }, []);
 
@@ -319,14 +351,30 @@ export default function SellerSupportPage() {
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end shrink-0">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-2xl font-black tracking-tight text-zinc-900 md:text-3xl">Support Center</h1>
+            <h1 id="seller-support-heading" tabIndex={-1} className="text-2xl font-black tracking-tight text-zinc-900 md:text-3xl">Support Center</h1>
           </div>
           <p className="mt-1 text-sm font-medium text-zinc-500">Manage your support tickets and communicate directly with ZOGULAR operations.</p>
         </div>
-        <Button onClick={() => setIsContactModalOpen(true)} className="h-11 w-full rounded-xl bg-zinc-900 px-6 font-bold text-white shadow-md hover:bg-zinc-800 md:w-auto transition-all active:scale-95">
+        <Button disabled={ticketCheck !== null && ticketCheck !== "loaded"} onClick={() => {
+          if (ticketCheckRequired.current) return;
+          contactOpen.current = true; setContactContext(null); setIsContactModalOpen(true);
+        }} className="h-11 w-full rounded-xl bg-zinc-900 px-6 font-bold text-white shadow-md hover:bg-zinc-800 md:w-auto transition-all active:scale-95">
           Contact Support
         </Button>
       </div>
+
+      <Suspense fallback={null}>
+        <RefundSupportContext onDraftReady={openOrderDraft} draftBlocked={ticketCheck !== null && ticketCheck !== "loaded"} />
+      </Suspense>
+
+      {ticketCheck ? <section aria-label="Ticket creation check" className="space-y-2 text-sm text-zinc-700">
+        <p role={ticketCheck === "failed" ? "alert" : "status"}>
+          {ticketCheck === "required" ? "Check your tickets before starting another request. Your previous request has not been confirmed." : ticketCheck === "checking" ? "Checking your tickets..." : ticketCheck === "failed"
+            ? "We could not load your tickets to check this request. Please check again before starting another ticket."
+            : "Your ticket list has been refreshed. A ticket may still be processing even if it is not listed. Review your tickets before starting a separate request."}
+        </p>
+        {ticketCheck === "failed" || ticketCheck === "required" ? <Button variant="outline" onClick={() => void checkCreatedTickets()}>{ticketCheck === "failed" ? "Check tickets again" : "Check tickets"}</Button> : null}
+      </section> : null}
 
       {supportEmail ? (
         <div className="rounded-3xl border border-zinc-200/80 bg-white p-5 shadow-sm md:p-6">
@@ -567,15 +615,22 @@ export default function SellerSupportPage() {
       </div>
 
       {/* 5. CONTACT SUPPORT MODAL */}
-      <ContactSupportModal
+      <Suspense fallback={null}><ContactSupportModal
         isOpen={isContactModalOpen}
-        onClose={() => setIsContactModalOpen(false)}
+        initialDraft={contactContext?.draft}
+        isContextCurrent={contactContext?.current}
+        returnFocusTo={contactContext?.opener}
+        onCheckTickets={() => void checkCreatedTickets()}
+        onUnconfirmed={markUnconfirmed}
+        onClose={() => { contactOpen.current = false; setIsContactModalOpen(false); setContactContext(null); }}
         onSuccess={(ticketId) => {
           setIsContactModalOpen(false);
+          contactOpen.current = false;
+          setContactContext(null);
           void loadTickets(true);
           setSelectedTicketId(ticketId);
         }}
-      />
+      /></Suspense>
     </div>
   );
 }

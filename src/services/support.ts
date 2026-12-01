@@ -111,8 +111,8 @@ function normalizeTicketsList(payload: unknown): SupportTicket[] {
 }
 
 export const supportApi = {
-  async fetchTickets(): Promise<SupportTicket[]> {
-    const payload = await apiClient<unknown>("/vendor/support/tickets", { method: "GET" });
+  async fetchTickets(options?: { cache: "no-store" }): Promise<SupportTicket[]> {
+    const payload = await apiClient<unknown>("/vendor/support/tickets", { method: "GET", ...options });
     return normalizeTicketsList(payload);
   },
   async getTicket(ticketId: string): Promise<SupportTicket> {
@@ -122,10 +122,12 @@ export const supportApi = {
     const ticket = (data as Record<string, unknown>)?.ticket ?? data;
     return normalizeTicket(ticket);
   },
-  async createTicket(subject: string, category: TicketCategory, priority: TicketPriority, message: string): Promise<SupportTicket> {
+  async createTicket(subject: string, category: TicketCategory, priority: TicketPriority, message: string, signal?: AbortSignal): Promise<SupportTicket> {
     const payload = await apiClient<unknown>("/vendor/support/tickets", {
       method: "POST",
       csrf: true,
+      noAutoReplay: true,
+      signal,
       body: JSON.stringify({ subject, category, priority, message })
     });
     const root = payload as Record<string, unknown> | null;

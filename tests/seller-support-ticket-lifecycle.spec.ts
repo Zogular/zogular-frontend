@@ -17,6 +17,7 @@ import http, { type Server } from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { resetApiClientSecurityStateForTests } from "../src/services/api";
+import { parseRefundSupportContext, verifiedRefundSupportDraft } from "../src/features/seller-support/lib/refund-support-context";
 
 test.use({ channel: process.env.SELLER_SUPPORT_BROWSER_CHANNEL });
 
@@ -68,8 +69,28 @@ let resolveCalls: string[] = [];
 let replyDelaysMsByTicket: Record<string, number> = {};
 let resolveDelaysMsByTicket: Record<string, number> = {};
 let failNextReplyForTicket: Record<string, number> = {};
+const ORDER_ID = "92b832d7-5a42-4bf9-8efb-fb4c1fd27803";
+const OTHER_ORDER_ID = "e0872d38-42b2-4b7d-89c1-90c36ef31e9d";
+const PUBLIC_REF = "ZMO-20261201-AB12CD34";
+let orderCalls: string[] = [];
+let createCalls: Record<string, unknown>[] = [];
+let orderFailure = 0;
+let orderStatus = "REFUNDED";
+let orderReturnedId = ORDER_ID;
+let orderDelay = 0;
+let createFailure = 0;
+let currentSellerId = "seller-fixture-1";
+let csrfDelay = 0;
+let csrfCalls = 0;
+let createMalformed = false;
+let listCalls = 0;
+let listFailure = 0;
 
 function resetFixtureState() {
+  orderCalls = []; createCalls = []; orderFailure = 0; orderStatus = "REFUNDED";
+  orderReturnedId = ORDER_ID; orderDelay = 0; createFailure = 0;
+  currentSellerId = "seller-fixture-1";
+  csrfDelay = 0; csrfCalls = 0; createMalformed = false; listCalls = 0; listFailure = 0;
   fixtureTickets = {
     "TKT-101": {
       id: "TKT-101",
@@ -275,6 +296,7 @@ async function assertBoxInsideViewport(locator: Locator, viewportWidth: number) 
 }
 
 test.beforeAll(async () => {
+  if (process.env.SELLER_SUPPORT_UNIT_ONLY === "true") return;
   await assertPortFree(BROWSER_HOST, BACKEND_PORT);
   await assertPortFree(BROWSER_HOST, BROWSER_PORT);
 
@@ -282,13 +304,24 @@ test.beforeAll(async () => {
     const url = new URL(req.url ?? "/", BACKEND_ORIGIN);
     res.setHeader("content-type", "application/json");
 
+    if (url.pathname === "/__strict") {
+      res.setHeader("content-type", "text/html");
+      res.end('<!doctype html><html><body><div id="root"></div><script src="/__strict.js"></script></body></html>');
+      return;
+    }
+    if (url.pathname === "/__strict.js" && process.env.SELLER_SUPPORT_STRICT_BUNDLE) {
+      res.setHeader("content-type", "application/javascript");
+      res.end(fs.readFileSync(process.env.SELLER_SUPPORT_STRICT_BUNDLE));
+      return;
+    }
+
     if (url.pathname === "/api/v1/user/me") {
       res.end(
         JSON.stringify({
           status: "success",
           data: {
             user: {
-              id: "seller-fixture-1",
+              id: currentSellerId,
               firstName: "Mwape",
               lastName: "Banda",
               email: "seller@example.zm",
@@ -308,7 +341,7 @@ test.beforeAll(async () => {
           data: {
             vendorApplication: {
               id: "app-fixture-1",
-              userId: "seller-fixture-1",
+              userId: currentSellerId,
               sellerType: "REGISTERED_BUSINESS",
               status: "APPROVED",
               ownerFullName: "Mwape Banda",
@@ -329,12 +362,55 @@ test.beforeAll(async () => {
     }
 
     if (url.pathname === "/api/v1/auth/csrf-token") {
+      csrfCalls++;
+      if (csrfDelay) await new Promise(resolve => setTimeout(resolve, csrfDelay));
       res.setHeader("set-cookie", "_csrf=test-csrf-cookie; Path=/; HttpOnly; SameSite=Lax");
       res.end(JSON.stringify({ status: "success", data: { csrfToken: "test-csrf-token" } }));
       return;
     }
 
+    if (url.pathname.startsWith("/api/v1/vendor/orders/") && req.method === "GET") {
+      const id = url.pathname.split("/").at(-1)!;
+      orderCalls.push(id);
+      const snapshot = { id: orderReturnedId, status: orderStatus, failure: currentSellerId === "seller-fixture-1" ? orderFailure : 404, delay: orderDelay };
+      if (snapshot.delay) await new Promise(resolve => setTimeout(resolve, snapshot.delay));
+      if (snapshot.failure || id !== ORDER_ID) {
+        res.statusCode = snapshot.failure || 404;
+        res.end(JSON.stringify({ message: "Private backend diagnostic must not be shown" }));
+      } else {
+        res.end(JSON.stringify({ status: "success", data: { order: {
+          id: snapshot.id, orderNumber: PUBLIC_REF, status: snapshot.status, sellerStatus: snapshot.status,
+          allowedSellerTransitions: [], totalAmount: 100, paymentStatus: null, deliveryMethod: "DELIVERY",
+          createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z", items: [],
+          customer: { name: "BUYER_PRIVATE_TOKEN", email: "private-buyer@example.invalid", phone: "PRIVATE_PHONE" },
+        } } }));
+      }
+      return;
+    }
+
+    if (url.pathname === "/api/v1/vendor/support/tickets" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      createCalls.push(body);
+      if (createFailure) {
+        res.statusCode = createFailure;
+        res.end(JSON.stringify({ message: "Private create diagnostic" }));
+        return;
+      }
+      const ticket: FixtureTicket = { ...fixtureTickets["TKT-103"], id: "TKT-104", subject: String(body.subject),
+        category: body.category as FixtureTicket["category"], priority: body.priority as FixtureTicket["priority"],
+        status: "open", messages: [] };
+      fixtureTickets[ticket.id] = ticket;
+      res.end(JSON.stringify(createMalformed ? { status: "success", data: {} } : { status: "success", data: { ticket } }));
+      return;
+    }
+
     if (url.pathname === "/api/v1/vendor/support/tickets" && req.method === "GET") {
+      listCalls++;
+      if (listFailure) {
+        res.statusCode = listFailure;
+        res.end(JSON.stringify({ message: "Private list diagnostic" }));
+        return;
+      }
       res.end(
         JSON.stringify({
           status: "success",
@@ -664,3 +740,335 @@ for (const viewport of VIEWPORTS) {
     await context.close();
   });
 }
+
+test("refund context contract: singleton encoded UUID query and bounded verified reference", () => {
+  expect(parseRefundSupportContext("")).toEqual({ kind: "none" });
+  expect(parseRefundSupportContext(`orderId=${ORDER_ID}&topic=refund`)).toEqual({ kind: "order", orderId: ORDER_ID });
+  expect(parseRefundSupportContext(`%6FrderId=%39${ORDER_ID.slice(1)}&%74opic=%72efund`)).toEqual({ kind: "order", orderId: ORDER_ID });
+  for (const query of [
+    "topic=refund", `orderId=${ORDER_ID}`, `orderId=${ORDER_ID}&topic=other`,
+    `orderId=${ORDER_ID}&orderId=${ORDER_ID}&topic=refund`,
+    `orderId=${ORDER_ID}&%6FrderId=${ORDER_ID}&topic=refund`,
+    `orderId=${ORDER_ID}&topic=refund&topic=refund`, `orderId=${ORDER_ID}&topic=refund&extra=true`,
+    "orderId=%2539bad&topic=refund", "orderId=%E0%A4%A&topic=refund", "orderId=%2Fetc&topic=refund",
+    `orderId=+${ORDER_ID}&topic=refund`, `orderId=${"a".repeat(600)}&topic=refund`,
+  ]) expect(parseRefundSupportContext(query)).toEqual({ kind: "invalid" });
+  const order = { id: ORDER_ID, status: "refund", orderNumber: PUBLIC_REF };
+  expect(verifiedRefundSupportDraft(ORDER_ID, order)).toEqual({ subject: `Refund question: ${PUBLIC_REF}`, category: "order" });
+  for (const change of [
+    { id: OTHER_ORDER_ID }, { status: "complete" }, { orderNumber: ORDER_ID.toUpperCase() },
+    { orderNumber: "https://example.invalid/private" }, { orderNumber: "<buyer>" }, { orderNumber: "A-" + "B".repeat(64) },
+  ]) expect(verifiedRefundSupportDraft(ORDER_ID, { ...order, ...change })).toBeNull();
+});
+
+for (const width of [320, 1440]) {
+  test(`refund context verified editable draft and single keyboard-confined dialog at ${width}`, async ({ browser }, testInfo) => {
+    const context = await browser.newContext({ viewport: { width, height: width === 320 ? 568 : 900 }, serviceWorkers: "block" });
+    const containment = await installNetworkContainment(context);
+    const page = await context.newPage();
+    await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+    const launch = page.getByRole("button", { name: "Start order support request" });
+    await expect(launch).toBeVisible();
+    expect(createCalls).toEqual([]);
+    await expect(page.getByRole("region", { name: "Order support request" })).toContainText(PUBLIC_REF);
+    await launch.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toHaveCount(1);
+    expect(await page.getByRole("button", { name: "Contact Support", exact: true, includeHidden: true })
+      .evaluate(node => getComputedStyle(node).pointerEvents)).toBe("none");
+    await expect(page.getByLabel("Subject", { exact: true })).toHaveValue(`Refund question: ${PUBLIC_REF}`);
+    await expect(page.getByLabel("Category", { exact: true })).toHaveValue("order");
+    const textMetrics = [];
+    for (const label of ["Category", "Priority"]) {
+      const metric = await page.getByLabel(label, { exact: true }).evaluate((node) => {
+        const select = node as HTMLSelectElement;
+        const style = getComputedStyle(select);
+        const canvas = document.createElement("canvas").getContext("2d")!;
+        canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        return { font: canvas.font, text: select.selectedOptions[0].text,
+          textWidth: canvas.measureText(select.selectedOptions[0].text).width,
+          fieldWidth: select.clientWidth, paddingLeft: parseFloat(style.paddingLeft), paddingRight: parseFloat(style.paddingRight) };
+      });
+      textMetrics.push({ label, ...metric });
+    }
+    await testInfo.attach(`refund-support-text-width-${width}`, { body: JSON.stringify(textMetrics, null, 2), contentType: "application/json" });
+    for (const metric of textMetrics) {
+      expect(metric.textWidth + 8).toBeLessThanOrEqual(metric.fieldWidth - metric.paddingLeft - metric.paddingRight);
+    }
+    await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+    await page.getByLabel("Message", { exact: true }).fill("Discard this unsent draft");
+    for (let index = 0; index < 12; index++) {
+      await page.keyboard.press("Tab");
+      expect(await dialog.evaluate(node => node.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press("Shift+Tab");
+    expect(await dialog.evaluate(node => node.contains(document.activeElement))).toBe(true);
+    for (const label of ["Category", "Priority"]) {
+      await page.getByLabel(label, { exact: true }).focus();
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Shift+Tab");
+      expect(await page.getByLabel(label, { exact: true }).evaluate(node => getComputedStyle(node).getPropertyValue("--tw-ring-inset").trim())).toBe("inset");
+    }
+    await page.getByRole("button", { name: "Submit Ticket", exact: true }).scrollIntoViewIfNeeded();
+    await expect(page.getByRole("button", { name: "Submit Ticket", exact: true })).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Close support contact modal" })).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+    await attachScreenshot(page, testInfo, `refund-support-dialog-${width}.png`);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(launch).toBeFocused();
+    const reads = orderCalls.length;
+    await launch.click();
+    await expect(dialog).toBeVisible();
+    expect(orderCalls.length).toBeGreaterThan(reads);
+    await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+    await page.getByRole("button", { name: "Close support contact modal" }).click();
+    await expect(launch).toBeFocused();
+    await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+    await expect(dialog).toHaveCount(1);
+    await expect(page.getByLabel("Subject", { exact: true })).toHaveValue("");
+    await expect(page.getByLabel("Category", { exact: true })).toHaveValue("general");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Contact Support", exact: true })).toBeFocused();
+    await launch.click();
+    await expect(dialog).toBeVisible();
+    await page.getByLabel("Subject", { exact: true }).fill(`Refund question: ${PUBLIC_REF} - please clarify`);
+    await page.getByLabel("Message", { exact: true }).fill("Please clarify this order status.");
+    await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(createCalls).toEqual([{ subject: `Refund question: ${PUBLIC_REF} - please clarify`, category: "order", priority: "medium", message: "Please clarify this order status." }]);
+    expect(JSON.stringify(createCalls)).not.toContain(ORDER_ID);
+    expect(JSON.stringify(createCalls)).not.toContain("BUYER_PRIVATE_TOKEN");
+    expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+    await context.close();
+  });
+}
+
+test("refund context unavailable remains recoverable and manual blank ticket uses original fields", async ({ browser }, testInfo) => {
+  const context = await browser.newContext({ viewport: { width: 320, height: 900 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  for (const scenario of ["invalid", "foreign", "failure", "stale", "mismatch"] as const) {
+    orderFailure = scenario === "failure" ? 503 : 0;
+    orderStatus = scenario === "stale" ? "DELIVERED" : "REFUNDED";
+    orderReturnedId = scenario === "mismatch" ? OTHER_ORDER_ID : ORDER_ID;
+    const id = scenario === "invalid" ? "%252Fbad" : scenario === "foreign" ? OTHER_ORDER_ID : ORDER_ID;
+    const reads = orderCalls.length;
+    await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${id}&topic=refund`);
+    await expect(page.getByRole("region", { name: "Order support request" })).toContainText("We could not confirm this order");
+    if (scenario === "invalid") expect(orderCalls.length).toBe(reads);
+    expect(createCalls).toEqual([]);
+    await expect(page.getByText("Private backend diagnostic must not be shown", { exact: true })).toHaveCount(0);
+  }
+  await attachScreenshot(page, testInfo, "refund-support-unavailable-320.png");
+  orderFailure = 0; orderStatus = "REFUNDED"; orderReturnedId = ORDER_ID;
+  await page.getByRole("button", { name: "Check order again" }).click();
+  await expect(page.getByRole("button", { name: "Start order support request" })).toBeVisible();
+  await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Category", { exact: true })).toHaveValue("general");
+  await page.getByLabel("Subject", { exact: true }).fill("Normal support question");
+  await page.getByLabel("Message", { exact: true }).fill("Please help with my store.");
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(createCalls).toEqual([{ subject: "Normal support question", category: "general", priority: "medium", message: "Please help with my store." }]);
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context discards delayed query and seller completions and never treats denial as acknowledgement", async ({ browser }, testInfo) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  orderDelay = 500;
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  await expect.poll(() => orderCalls.length).toBeGreaterThan(0);
+  await page.evaluate(id => history.pushState(null, "", `/seller/support?orderId=${id}&topic=refund`), OTHER_ORDER_ID);
+  await expect(page.getByRole("region", { name: "Order support request" })).toContainText("We could not confirm");
+  await expect(page.getByText(`Refund question: ${PUBLIC_REF}`, { exact: true })).toHaveCount(0);
+  orderDelay = 0;
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  await page.getByRole("button", { name: "Start order support request" }).click();
+  await page.getByLabel("Message", { exact: true }).fill("SELLER_A_DRAFT_PRIVATE");
+  currentSellerId = "seller-fixture-2";
+  await page.evaluate(() => {
+    const user = JSON.parse(localStorage.getItem("zogular_auth_user")!);
+    localStorage.setItem("zogular_auth_user", JSON.stringify({ ...user, id: "seller-fixture-2" }));
+    dispatchEvent(new Event("zogular:auth-session-changed"));
+  });
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Order support request" })).toContainText("We could not confirm");
+  await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  createFailure = 500;
+  await page.getByLabel("Subject", { exact: true }).fill("Unacknowledged question");
+  await page.getByLabel("Message", { exact: true }).fill("Please help.");
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByText(/Check your tickets before sending another request/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Submit Ticket", exact: true })).toBeDisabled();
+  expect(createCalls).toHaveLength(1);
+  expect(JSON.stringify(createCalls)).not.toContain("SELLER_A_DRAFT_PRIVATE");
+  await attachScreenshot(page, testInfo, "refund-support-unacknowledged-1440.png");
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context retirement during delayed real fixture CSRF drops POST while same-session control creates once", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  csrfDelay = 500;
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  await page.getByRole("button", { name: "Start order support request" }).click();
+  await page.getByLabel("Message", { exact: true }).fill("Retire before dispatch");
+  const tokenResponse = page.waitForResponse(response => response.url().endsWith("/auth/csrf-token"));
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  await expect.poll(() => csrfCalls).toBe(1);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close support contact modal" })).toBeDisabled();
+  await page.evaluate(id => history.pushState(null, "", `/seller/support?orderId=${id}&topic=refund`), OTHER_ORDER_ID);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await (await tokenResponse).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(createCalls).toEqual([]);
+  await page.goto(`${BROWSER_ORIGIN}/seller/support`);
+  await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+  await page.getByLabel("Subject", { exact: true }).fill("Same-session control");
+  await page.getByLabel("Message", { exact: true }).fill("Create exactly once");
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(createCalls).toHaveLength(1);
+  expect(createCalls[0]).toEqual({ subject: "Same-session control", category: "general", priority: "medium", message: "Create exactly once" });
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context malformed acknowledgement locks resubmit and explicit ticket check has distinct read failure", async ({ browser }, testInfo) => {
+  const context = await browser.newContext({ viewport: { width: 320, height: 568 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  createMalformed = true;
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  await page.getByRole("button", { name: "Start order support request" }).click();
+  await page.getByLabel("Message", { exact: true }).fill("One potentially committed request");
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "We could not confirm" })).toBeVisible();
+  const submit = page.getByRole("button", { name: "Submit Ticket", exact: true });
+  await expect(submit).toBeDisabled();
+  await page.getByRole("dialog").locator("form").evaluate(form => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(createCalls).toHaveLength(1);
+  expect(fixtureTickets["TKT-104"]).toBeDefined();
+  await page.getByRole("button", { name: "Check tickets", exact: true }).scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: "Close support contact modal" })).toBeInViewport();
+  await attachScreenshot(page, testInfo, "refund-support-unconfirmed-modal-320x568.png");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Contact Support", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Start order support request" })).toBeDisabled();
+  await expect(page.getByRole("heading", { name: "Support Center", exact: true })).toBeFocused();
+  expect(createCalls).toHaveLength(1);
+  const reads = listCalls;
+  listFailure = 503;
+  const check = page.getByRole("button", { name: "Check tickets", exact: true });
+  await check.scrollIntoViewIfNeeded();
+  await expect(check).toBeInViewport();
+  await attachScreenshot(page, testInfo, "refund-support-unconfirmed-320x568.png");
+  await check.click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Ticket creation check" })).toContainText("We could not load your tickets to check this request");
+  expect(listCalls).toBeGreaterThan(reads);
+  expect(createCalls).toHaveLength(1);
+  listFailure = 0;
+  await page.getByRole("button", { name: "Check tickets again", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Ticket creation check" })).toContainText("A ticket may still be processing even if it is not listed");
+  await expect(page.getByRole("button", { name: /TKT-104/ })).toBeVisible();
+  expect(createCalls).toHaveLength(1);
+  await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  await page.getByRole("button", { name: "Close support contact modal" }).click();
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context StrictMode development effect replay gives the current draft a live scope and retires its attempt", async ({ browser }, testInfo) => {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  await page.goto(`${BACKEND_ORIGIN}/__strict`);
+  await expect(page.getByLabel("Subject", { exact: true })).toBeVisible();
+  const replay = await page.evaluate(() => {
+    const state = (window as unknown as { strictState: { controllers: AbortController[] } }).strictState;
+    return state.controllers.map(controller => controller.signal.aborted);
+  });
+  expect(replay).toEqual([true, false]);
+  await page.getByLabel("Subject", { exact: true }).fill("StrictMode live attempt");
+  await page.getByLabel("Message", { exact: true }).fill("Inert lifecycle contract");
+  await page.getByRole("button", { name: "Submit Ticket", exact: true }).click();
+  const attempt = await page.evaluate(() => {
+    const runtime = window as unknown as { strictState: { attemptSignals: AbortSignal[] }; strictUnmount: () => void };
+    const before = runtime.strictState.attemptSignals.map(signal => signal.aborted);
+    runtime.strictUnmount();
+    return { before, after: runtime.strictState.attemptSignals.map(signal => signal.aborted) };
+  });
+  expect(attempt).toEqual({ before: [false], after: [true] });
+  await testInfo.attach("strictmode-effect-replay", { body: JSON.stringify({ replay, attempt }), contentType: "application/json" });
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context retires an open route draft and delayed contextual launch cannot replace a manual draft", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  const launch = page.getByRole("button", { name: "Start order support request" });
+  await launch.click();
+  await page.getByLabel("Message", { exact: true }).fill("OLD_ORDER_DRAFT");
+  await page.evaluate(id => history.pushState(null, "", `/seller/support?orderId=${id}&topic=refund`), OTHER_ORDER_ID);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Order support request" })).toContainText("We could not confirm");
+  await page.evaluate(id => history.pushState(null, "", `/seller/support?orderId=${id}&topic=refund`), ORDER_ID);
+  await expect(launch).toBeVisible();
+  orderDelay = 400;
+  const reads = orderCalls.length;
+  await launch.click();
+  await expect.poll(() => orderCalls.length).toBeGreaterThan(reads);
+  await page.getByRole("button", { name: "Contact Support", exact: true }).click();
+  await page.getByLabel("Subject", { exact: true }).fill("My normal support question");
+  await page.getByLabel("Message", { exact: true }).fill("MANUAL_UNSENT_TEXT");
+  await expect.poll(() => page.getByRole("button", { name: "Start order support request", includeHidden: true }).count()).toBe(1);
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue("My normal support question");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("MANUAL_UNSENT_TEXT");
+  await page.keyboard.press("Escape");
+  await launch.click();
+  await expect(page.getByLabel("Subject", { exact: true })).toHaveValue(`Refund question: ${PUBLIC_REF}`);
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  expect(createCalls).toEqual([]);
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
+
+test("refund context drops a pending seller A lookup when the workspace becomes seller B", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  const containment = await installNetworkContainment(context);
+  const page = await context.newPage();
+  orderDelay = 500;
+  await page.goto(`${BROWSER_ORIGIN}/seller/support?orderId=${ORDER_ID}&topic=refund`);
+  await expect.poll(() => orderCalls.length).toBeGreaterThan(0);
+  currentSellerId = "seller-fixture-2";
+  await page.evaluate(() => {
+    const user = JSON.parse(localStorage.getItem("zogular_auth_user")!);
+    localStorage.setItem("zogular_auth_user", JSON.stringify({ ...user, id: "seller-fixture-2" }));
+    dispatchEvent(new Event("zogular:auth-session-changed"));
+  });
+  await expect(page.getByRole("region", { name: "Order support request" })).toContainText("We could not confirm");
+  await expect(page.getByText(`Refund question: ${PUBLIC_REF}`, { exact: true })).toHaveCount(0);
+  expect(createCalls).toEqual([]);
+  expect(containment.httpViolations).toEqual([]); expect(containment.wsViolations).toEqual([]);
+  await context.close();
+});
