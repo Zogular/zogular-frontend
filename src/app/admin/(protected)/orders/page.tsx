@@ -123,6 +123,8 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
   const currentQuery = useRef(queryKey);
   const queueRequest = useRef(0);
   const confirmedOrders = useRef(new Map<string, AdminOrderRecord>());
+  const orderOpener = useRef<HTMLButtonElement | null>(null);
+  const statusFilterControl = useRef<HTMLSelectElement | null>(null);
 
   useLayoutEffect(() => {
     active.current = true;
@@ -131,6 +133,28 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
       queueRequest.current += 1;
     };
   }, []);
+
+  function openOrder(id: string, opener: HTMLButtonElement) {
+    orderOpener.current = opener;
+    setSelectedOrderId(id);
+  }
+
+  function restoreOrderFocus(event: Event) {
+    if (!active.current) return;
+    // Queue refresh or a layout change can remove or hide the opening button.
+    const opener = orderOpener.current;
+    orderOpener.current = null;
+    for (const target of [opener, statusFilterControl.current]) {
+      if (!target?.isConnected || target.matches(":disabled, [aria-disabled='true']") ||
+          !target.getClientRects().length ||
+          target.ownerDocument.defaultView?.getComputedStyle(target).visibility !== "visible") continue;
+      target.focus({ preventScroll: true });
+      if (target.ownerDocument.activeElement === target) {
+        event.preventDefault();
+        return;
+      }
+    }
+  }
 
   const loadOrders = useCallback(async () => {
     if (!active.current || currentQuery.current !== queryKey) return;
@@ -321,6 +345,7 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
           className="flex-1"
         />
         <select
+          ref={statusFilterControl}
           aria-label="Filter by order status"
           value={statusFilter}
           onChange={(event) => {
@@ -392,7 +417,7 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
               </div>
               <Button
                 variant="outline"
-                onClick={() => setSelectedOrderId(order.id)}
+                onClick={(event) => openOrder(order.id, event.currentTarget)}
                 className="mt-4 w-full rounded-xl font-black"
               >
                 Open order
@@ -528,7 +553,7 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
                     <td className="px-5 py-4 text-right align-top">
                       <Button
                         variant="outline"
-                        onClick={() => setSelectedOrderId(order.id)}
+                        onClick={(event) => openOrder(order.id, event.currentTarget)}
                         className="rounded-xl font-black"
                       >
                         Open order
@@ -573,6 +598,7 @@ function AdminOrdersQueue({ canManageFulfillment }: { canManageFulfillment: bool
       <AdminDetailSheet
         contained
         open={Boolean(selectedOrder)}
+        onCloseAutoFocus={restoreOrderFocus}
         onOpenChange={(open) => {
           if (!open && !submitting && !refreshingOrder) {
             setSelectedOrderId(null);

@@ -12,6 +12,7 @@ export interface MediaPreviewModalProps {
   url?: string | null;
   title?: string;
   fileKind?: "image" | "pdf" | "auto";
+  returnFocusRef?: React.RefObject<HTMLButtonElement | null>;
 }
 
 function checkIsPdf(url?: string | null, fileKind?: string): boolean {
@@ -28,6 +29,7 @@ export function MediaPreviewModal({
   url,
   title = "File Preview",
   fileKind = "auto",
+  returnFocusRef,
 }: MediaPreviewModalProps) {
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const isPdf = checkIsPdf(url, fileKind);
@@ -41,9 +43,24 @@ export function MediaPreviewModal({
     onClose();
   };
 
+  const handleCloseAutoFocus = (event: Event) => {
+    const target = returnFocusRef?.current;
+    if (!target?.isConnected || target.matches(":disabled, [aria-disabled='true']")) return;
+    if (!target.getClientRects().length ||
+      target.ownerDocument.defaultView?.getComputedStyle(target).visibility !== "visible") return;
+
+    // The async opener can lose focus while disabled before the dialog opens.
+    target.focus({ preventScroll: true });
+    if (target.ownerDocument.activeElement === target) event.preventDefault();
+  };
+
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && handleClose()}>
-      <DialogContent showCloseButton={false} className="max-w-4xl border-none bg-zinc-950/95 p-0 text-white shadow-2xl backdrop-blur-xl sm:rounded-3xl max-h-[92vh] flex flex-col overflow-hidden">
+      <DialogContent
+        showCloseButton={false}
+        onCloseAutoFocus={returnFocusRef ? handleCloseAutoFocus : undefined}
+        className="max-w-4xl border-none bg-zinc-950/95 p-0 text-white shadow-2xl backdrop-blur-xl sm:rounded-3xl max-h-[92vh] flex flex-col overflow-hidden"
+      >
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3 py-2.5 sm:flex-nowrap sm:px-5 sm:py-3.5 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-zinc-800/90 text-zinc-300">

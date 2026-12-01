@@ -40,6 +40,7 @@ export function UploadTile({
   onRequestPreviewUrl,
 }: UploadTileProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const viewButtonRef = useRef<HTMLButtonElement>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -133,6 +134,7 @@ export function UploadTile({
           {url ? (
             <>
               <button
+                ref={viewButtonRef}
                 type="button"
                 onClick={openPreview}
                 disabled={previewLoading}
@@ -146,6 +148,7 @@ export function UploadTile({
                 onClose={() => setPreviewOpen(false)}
                 url={previewUrl}
                 title={title}
+                returnFocusRef={viewButtonRef}
               />
             </>
           ) : null}
