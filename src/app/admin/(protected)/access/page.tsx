@@ -58,16 +58,21 @@ function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorI
   const listRequest = useRef<AbortController | null>(null);
   const selectedAdmin = admins.find((admin) => admin.id === selectedAdminId);
   const [contactSessionCurrent, setContactSessionCurrent] = useState(true);
-  const expireContactSession = useCallback(() => setContactSessionCurrent(false), []);
+  const contactSessionInvalidated = useRef(false);
+  const expireContactSession = useCallback(() => {
+    contactSessionInvalidated.current = true;
+    setContactSessionCurrent(false);
+  }, []);
   useEffect(() => {
     if (!canManageContact) return;
     const visibility = () => { if (document.hidden) expireContactSession(); };
     visibility();
     document.addEventListener("visibilitychange", visibility);
-    window.addEventListener("pagehide", expireContactSession);
+    // Mark navigation before the panel's bubble listener invokes its shared expiry callback.
+    window.addEventListener("pagehide", expireContactSession, true);
     return () => {
       document.removeEventListener("visibilitychange", visibility);
-      window.removeEventListener("pagehide", expireContactSession);
+      window.removeEventListener("pagehide", expireContactSession, true);
     };
   }, [canManageContact, expireContactSession]);
 
@@ -116,14 +121,20 @@ function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorI
     ));
   }
 
-  function handleSessionExpired() {
+  const handleSessionExpired = useCallback(() => {
     listRequest.current?.abort();
     listRequest.current = null;
     setAdmins([]);
     setSelectedAdminId(null);
     setLoading(false);
     setFailure({ message: SESSION_EXPIRED_MESSAGE, signInRequired: true });
-  }
+  }, []);
+
+  const handleContactSessionExpired = useCallback(() => {
+    // Background invalidation is not a server401; a confirmed foreground401 purges all directory data.
+    if (document.hidden || contactSessionInvalidated.current) expireContactSession();
+    else handleSessionExpired();
+  }, [expireContactSession, handleSessionExpired]);
 
   function handleRefresh() {
     setLoading(true);
@@ -255,7 +266,7 @@ function AdminDirectory({ actorId, canChangeStatus, canManageContact }: { actorI
                 contactSessionCurrent
                   ? <AdminContactPermissionPanel key={JSON.stringify([selectedAdmin.id, selectedAdmin.role])}
                       actorId={actorId} id={selectedAdmin.id} role={selectedAdmin.role} name={getAdminName(selectedAdmin)}
-                      onSessionExpired={expireContactSession} />
+                      onSessionExpired={handleContactSessionExpired} />
                   : <Button variant="outline" onClick={() => window.location.reload()}>Reopen Access Control to verify your session</Button>
               ) : null}
           </div>

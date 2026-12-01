@@ -300,6 +300,131 @@ test("proxy uses incoming CSRF pair without duplicate bootstrap and forwards the
 });
 
 const supportReplyPath = ["admin", "support", "tickets", "ticket-1", "messages"];
+
+test.describe("contact policy proxy boundary", () => {
+  const keys = ["INTERNAL_BACKEND_URL", "ADMIN_API_URL", "NEXT_PUBLIC_API_URL"] as const;
+  let saved: Array<string | undefined>;
+  const segments = ["AdMiN", "UsErS", "Staff-Ab%2F9", "SeLlEr-CoNtAcT-PeRmIsSiOn"];
+  const body = JSON.stringify({ effect: "DENY", expectedRevision: 1, reason: "Synthetic review" });
+  const cookie = "accessToken=buyer-secret; refreshToken=buyer-refresh; zogular_admin_session=admin-fixture; _csrf=contact-csrf";
+  const request = (method: string, csrf = true, path = segments) => new Request(
+    `http://frontend.test/api/backend/${path.map(encodeURIComponent).join("/")}?review=1`, {
+      method, headers: { "Content-Type": "application/json", Cookie: cookie,
+        ...(csrf ? { "X-CSRF-Token": "contact-csrf" } : {}) },
+      ...(method === "GET" || method === "HEAD" ? {} : { body }),
+    });
+
+  test.beforeEach(() => {
+    saved = keys.map(key => process.env[key]);
+    delete process.env.INTERNAL_BACKEND_URL;
+    process.env.ADMIN_API_URL = "http://admin.fixture.test/private/v1";
+    process.env.NEXT_PUBLIC_API_URL = "http://buyer.fixture.test/public/v1";
+  });
+  test.afterEach(() => {
+    keys.forEach((key, index) => {
+      if (saved[index] === undefined) delete process.env[key];
+      else process.env[key] = saved[index];
+    });
+  });
+
+  for (const method of ["GET", "HEAD", "PATCH"]) {
+    for (const status of [200, 401, 403, 409, 502, 503]) {
+      test(`${method} preserves ${status}, isolates mixed-case admin identity and prohibits caching/redirects`, async () => {
+        const payload = { status: status === 200 ? "success" : "fail", message: "Synthetic response" };
+        const mock = installFetchMock((url, init) => {
+          expect(url.toString()).toBe("http://admin.fixture.test/private/v1/AdMiN/UsErS/Staff-Ab%252F9/SeLlEr-CoNtAcT-PeRmIsSiOn?review=1");
+          expect(init.method).toBe(method);
+          expect(init.redirect).toBe("error");
+          expect(init.cache).toBe("no-store");
+          const headers = new Headers(init.headers);
+          expect(headers.get("cookie")).toBe("zogular_admin_session=admin-fixture; _csrf=contact-csrf");
+          expect(headers.get("authorization")).toBe("Bearer admin-fixture");
+          if (method === "PATCH") expect(headers.get("x-csrf-token")).toBe("contact-csrf");
+          expect(init.body === undefined ? undefined : new TextDecoder().decode(init.body as ArrayBuffer))
+            .toBe(method === "PATCH" ? body : undefined);
+          return new Response(method === "HEAD" ? null : JSON.stringify(payload), { status,
+            headers: { "Content-Type": "application/json", "Set-Cookie": "fixture_marker=1; Path=/",
+              ...(status % 2 ? {} : { "Cache-Control": "public, max-age=600" }) } });
+        });
+        try {
+          const result = await proxyPatch(request(method), { params: Promise.resolve({ path: segments }) });
+          expect(result.status).toBe(status);
+          expect(result.headers.get("cache-control")).toBe("private, no-store");
+          expect(result.headers.getSetCookie()).toEqual(["fixture_marker=1; Path=/"]);
+          expect(await result.text()).toBe(method === "HEAD" ? "" : JSON.stringify(payload));
+          expect(mock.calls).toHaveLength(1);
+        } finally { mock.restore(); }
+      });
+    }
+
+    test(`${method} upstream rejection is sanitized, private and never retried`, async () => {
+      const mock = installFetchMock((_url, init) => {
+        expect(init.redirect).toBe("error");
+        throw new TypeError("SECRET redirect or transport diagnostic");
+      });
+      try {
+        const result = await proxyGet(request(method), { params: Promise.resolve({ path: segments }) });
+        expect(result.status).toBe(method === "PATCH" ? 502 : 503);
+        expect(result.headers.get("cache-control")).toBe("private, no-store");
+        expect(result.headers.get("location")).toBeNull();
+        expect(await result.json()).toEqual({ status: "fail", message: method === "PATCH"
+          ? "We could not confirm whether this permission change completed."
+          : "We could not load this permission. Please try again." });
+        expect(mock.calls).toHaveLength(1);
+      } finally { mock.restore(); }
+    });
+  }
+
+  for (const mode of ["success", "network", "non-ok", "malformed"] as const) {
+    test(`contact CSRF preparation ${mode} uses only admin backend with redirect rejection`, async () => {
+      const mock = installFetchMock((url, init) => {
+        expect(url.origin).toBe("http://admin.fixture.test");
+        expect(init.redirect).toBe("error");
+        expect(init.cache).toBe("no-store");
+        expect(new Headers(init.headers).get("cookie")).not.toMatch(/buyer-secret|buyer-refresh/);
+        if (url.pathname === "/private/v1/auth/csrf-token") {
+          expect(init.method).toBe("GET");
+          if (mode === "network") throw new TypeError("SECRET csrf redirect diagnostic");
+          if (mode === "non-ok") return jsonResponse({ message: "SECRET csrf failure" }, 403);
+          if (mode === "malformed") return jsonResponse({ data: {} });
+          return jsonResponse({ data: { csrfToken: "fresh-contact-csrf" } }, 200,
+            { "Set-Cookie": "_csrf=fresh-contact-csrf; Path=/; HttpOnly" });
+        }
+        expect(mode).toBe("success");
+        expect(init.method).toBe("PATCH");
+        expect(new Headers(init.headers).get("x-csrf-token")).toBe("fresh-contact-csrf");
+        expect(new Headers(init.headers).get("cookie")).toContain("_csrf=fresh-contact-csrf");
+        expect(new TextDecoder().decode(init.body as ArrayBuffer)).toBe(body);
+        return jsonResponse({ status: "success" });
+      });
+      try {
+        const result = await proxyPatch(request("PATCH", false), { params: Promise.resolve({ path: segments }) });
+        expect(result.status).toBe(mode === "success" ? 200 : 503);
+        expect(result.headers.get("cache-control")).toBe("private, no-store");
+        expect(await result.json()).toEqual(mode === "success" ? { status: "success" }
+          : { status: "fail", message: "We could not prepare this secure request. Please try again." });
+        expect(mock.calls.map(call => call.method)).toEqual(mode === "success" ? ["GET", "PATCH"] : ["GET"]);
+      } finally { mock.restore(); }
+    });
+  }
+
+  test("contact classification excludes neighboring, encoded and extra-segment paths", async () => {
+    const mock = installFetchMock((_url, init) => {
+      expect(init.redirect).toBeUndefined();
+      return jsonResponse({ status: "success" });
+    });
+    try {
+      for (const path of [segments.slice(0, 3), [...segments, "extra"],
+        ["vendor", ...segments.slice(1)], ["admin", "users", "staff", "preferences"],
+        ["AdMiN", "%75sers", "staff", segments[3]], ["AdMiN", "UsErS", "a/b", segments[3]]]) {
+        const result = await proxyGet(request("GET", true, path), { params: Promise.resolve({ path }) });
+        expect(result.headers.get("cache-control")).toBeNull();
+      }
+      expect(mock.calls).toHaveLength(6);
+    } finally { mock.restore(); }
+  });
+});
+
 const supportReplyAlias = ["AdMiN", "SuPpOrT", "TiCkEtS", "Ticket-Ab%2F9", "MeSsAgEs"];
 
 function supportProxyRequest(method: string, segments = supportReplyPath) {
@@ -513,5 +638,5 @@ test("auth CSRF hardening stays in the approved files and direct-backend mode is
   expect(apiSource).toContain("csrfTokenPromise = null;");
   expect(proxySource).toContain("CSRF_PREPARE_ERROR_RESPONSE");
   expect(proxySource).toContain("hasUsableIncomingCsrf(request, requestCookie)");
-  expect(proxySource).toContain("return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });");
+  expect(proxySource).toContain("return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503, headers: contactHeaders });");
 });

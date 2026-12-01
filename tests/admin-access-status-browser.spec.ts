@@ -51,6 +51,10 @@ function send(res: ServerResponse, status: number, value: unknown) {
 
 async function handleFixture(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", apiOrigin);
+  // Synthetic counterpart of the backend's before-auth contact-family privacy contract.
+  if (/^\/api\/v1\/admin\/users\/[^/]+\/seller-contact-permission$/i.test(url.pathname)) {
+    res.setHeader("Cache-Control", "private, no-store");
+  }
   const sessionActor = req.headers.authorization === "Bearer second-admin-fixture-token" ? "second-actor"
     : req.headers.authorization === "Bearer admin-fixture-token" ? access.actorId : null;
   if (req.method === "GET" && url.pathname === "/api/v1/user/me") {
@@ -268,6 +272,24 @@ function confirmPayload(isActive: boolean) {
 }
 
 const contactPanel = (page: Page) => page.getByRole("region", { name: "Seller contact permission" });
+
+/** A confirmed401 invalidates the complete directory decision context, including open portals. */
+async function expectDirectoryPurged(page: Page) {
+  await expect(page.getByRole("alert").filter({ hasText: "Your session is no longer authorized." })).toBeVisible();
+  await expect(page.getByRole("table")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Administrator Context" })).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "Revoke access", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^(Revoke access|Restore access|Confirm change|Refresh permission|Refresh admins)$/ })).toHaveCount(0);
+  await expect(contactPanel(page)).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText(targetName);
+  await expect(page.locator("body")).not.toContainText(longEmail);
+  await expect(page.locator("body")).not.toContainText(reason);
+  const stored = await page.evaluate(() => [localStorage, sessionStorage].flatMap(storage =>
+    Array.from({ length: storage.length }, (_, index) => storage.getItem(storage.key(index)!))));
+  expect(JSON.stringify(stored)).not.toContain(targetName);
+  expect(JSON.stringify(stored)).not.toContain(longEmail);
+  expect(JSON.stringify(stored)).not.toContain(reason);
+}
 test("contact contract: unchanged decisions retain their revision; resets advance without wrapping or losing the tombstone", () => {
   const current: ContactPolicy = { userId: subjectId, role: "TECH_ADMIN", updatedAt: createdAt, revision: null,
     effect: "INHERIT", allowed: true, canWrite: true };
@@ -408,6 +430,170 @@ test("contact policy: conflict requires a deliberate fresh read and new confirma
   expect(access.contact.writes).toHaveLength(1);
 });
 
+for (const denial of ["forbidden", "unauthenticated", "malformed-401", "malformed-403"] as const) {
+  test(`contact policy: ${denial} purges decision fields without replay or diagnostic disclosure`, async ({ page }, info) => {
+    const status = denial === "unauthenticated" || denial === "malformed-401" ? 401 : 403;
+    access.contact.writeStatus = status;
+    const refreshes: string[] = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.endsWith("/auth/refresh-token")) refreshes.push(request.url());
+    });
+    if (denial.startsWith("malformed")) await page.route(`**/api/backend/admin/users/${subjectId}/seller-contact-permission`, async route => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(status);
+      expect(response.headers()["cache-control"]).toBe("private, no-store");
+      await route.fulfill({ response, body: '{"message":"internal-fixture-detail"', contentType: "application/json" });
+    });
+    const sheet = await openAdmin(page);
+    const submit = await reviewContact(page);
+    const response = page.waitForResponse(res => res.url().endsWith(`/admin/users/${subjectId}/seller-contact-permission`) && res.request().method() === "PATCH");
+    const held = Promise.withResolvers<void>();
+    try {
+      if (status === 401) access.contact.hold = held.promise;
+      await submit.click();
+      if (status === 401) {
+        await expect.poll(() => access.contact.writes.length).toBe(1);
+        const statusDialog = await openConfirmation(page, "Revoke access");
+        await statusDialog.getByRole("textbox", { name: "Reason" }).fill(reason);
+      }
+    } finally { held.resolve(); access.contact.hold = null; }
+    expect((await response).status()).toBe(status);
+    expect(await (await response).headerValue("cache-control")).toBe("private, no-store");
+    const panel = contactPanel(page);
+    if (status === 401) {
+      await expectDirectoryPurged(page);
+    } else {
+      await expect(panel.getByRole("alert")).toContainText("could not be confirmed");
+      await expect(panel.getByRole("button", { name: "Refresh permission" })).toBeFocused();
+      await expect(panel).not.toContainText("Assigned rule:");
+      await expect(panel).not.toContainText("Effective access:");
+      await expect(sheet.getByText(`Email: ${longEmail}`, { exact: true })).toBeVisible();
+      await expect(sheet.getByRole("button", { name: "Revoke access", exact: true })).toBeVisible();
+      await expect(page.getByRole("alert").filter({ hasText: "Your session is no longer authorized." })).toHaveCount(0);
+    }
+    await expect(sheet.getByRole("combobox")).toHaveCount(0);
+    await expect(sheet.getByRole("textbox")).toHaveCount(0);
+    await expect(sheet.getByRole("button", { name: "Confirm change" })).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(reason);
+    await expect(page.locator("body")).not.toContainText(/internal-fixture-detail|SyntaxError|Unexpected|JSON|stack|csrf/i);
+    expect(access.contact.writes).toEqual([{ method: "PATCH", path: `/api/v1/admin/users/${subjectId}/seller-contact-permission`,
+      csrf: csrfToken, body: { expectedActorId: actorId, expectedRole: "TECH_ADMIN", expectedUpdatedAt: createdAt,
+        expectedRevision: null, effect: "DENY", reason } }]);
+    expect(access.contact.reads).toEqual([subjectId]);
+    expect(access.contact).toMatchObject({ effect: "INHERIT", revision: null, updatedAt: createdAt, transactions: 0 });
+    expect(refreshes).toEqual([]);
+    expect(access.mutations).toEqual([]);
+    expect(access.reads).toBe(1);
+    await page.screenshot({ path: info.outputPath(`contact-${denial}-purged.png`), animations: "disabled" });
+  });
+}
+
+for (const denial of ["unauthenticated", "malformed-401", "forbidden", "malformed-403"] as const) {
+  test(`contact policy: GET ${denial} purges only the authorized scope without replay`, async ({ page }, info) => {
+    const status = denial === "unauthenticated" || denial === "malformed-401" ? 401 : 403;
+    access.contact.status = status;
+    const held = Promise.withResolvers<void>();
+    access.contact.hold = held.promise;
+    const refreshes: string[] = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.endsWith("/auth/refresh-token")) refreshes.push(request.url());
+    });
+    if (denial.startsWith("malformed")) await page.route(`**/api/backend/admin/users/${subjectId}/seller-contact-permission`, async route => {
+      if (route.request().method() !== "GET") return route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(status);
+      expect(response.headers()["cache-control"]).toBe("private, no-store");
+      await route.fulfill({ response, body: '{"message":"internal-fixture-detail"', contentType: "application/json" });
+    });
+    try {
+      const response = page.waitForResponse(res => res.url().endsWith(`/admin/users/${subjectId}/seller-contact-permission`) && res.request().method() === "GET");
+      const sheet = await openAdmin(page);
+      await expect.poll(() => access.contact.reads.length).toBe(1);
+      const dialog = await openConfirmation(page, "Revoke access");
+      await dialog.getByRole("textbox", { name: "Reason" }).fill(reason);
+      held.resolve(); access.contact.hold = null;
+      expect((await response).status()).toBe(status);
+      expect(await (await response).headerValue("cache-control")).toBe("private, no-store");
+      if (status === 401) await expectDirectoryPurged(page);
+      else {
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(contactPanel(page).getByRole("alert")).toContainText("unavailable");
+        await expect(sheet.getByText(`Email: ${longEmail}`, { exact: true })).toBeVisible();
+        await expect(sheet.getByRole("button", { name: "Revoke access", exact: true })).toBeVisible();
+        await expect(page.getByRole("alert").filter({ hasText: "Your session is no longer authorized." })).toHaveCount(0);
+      }
+      await expect(page.locator("body")).not.toContainText(/internal-fixture-detail|SyntaxError|Unexpected|JSON|stack|csrf/i);
+      expect(access.reads).toBe(1);
+      expect(access.contact.reads).toEqual([subjectId]);
+      expect(access.contact.writes).toEqual([]);
+      expect(access.mutations).toEqual([]);
+      expect(refreshes).toEqual([]);
+      await page.screenshot({ path: info.outputPath(`contact-get-${denial}.png`), animations: "disabled" });
+    } finally { held.resolve(); access.contact.hold = null; }
+  });
+}
+
+for (const failure of ["timeout", "disconnection"] as const) {
+  test(`contact policy: ${failure} after an applied save stays uncertain until a fresh read without replay`, async ({ page }, info) => {
+    const held = Promise.withResolvers<void>();
+    const refreshes: string[] = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.endsWith("/auth/refresh-token")) refreshes.push(request.url());
+    });
+    if (failure === "disconnection") await page.route(`**/api/backend/admin/users/${subjectId}/seller-contact-permission`, async route => {
+      if (route.request().method() !== "PATCH") return route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      expect(response.headers()["cache-control"]).toBe("private, no-store");
+      expect(access.contact.transactions).toBe(1);
+      await route.abort("connectionreset");
+    });
+    try {
+      await openAdmin(page);
+      const submit = await reviewContact(page);
+      if (failure === "timeout") access.contact.hold = held.promise;
+      await submit.click();
+      await expect.poll(() => access.contact.transactions).toBe(1);
+      const storedVersion = access.contact.updatedAt;
+      expect(Date.parse(storedVersion)).toBeGreaterThan(Date.parse(createdAt));
+      expect(access.contact).toMatchObject({ effect: "DENY", allowed: false, revision: 1 });
+      const panel = contactPanel(page);
+      await expect(panel.getByRole("alert")).toContainText("could not be confirmed", { timeout: 15_000 });
+      await expect(panel.getByRole("button", { name: "Refresh permission" })).toBeFocused();
+      await expect(panel.getByRole("combobox")).toHaveCount(0);
+      await expect(panel.getByRole("textbox")).toHaveCount(0);
+      await expect(panel.getByRole("button", { name: "Confirm change" })).toHaveCount(0);
+      await expect(panel).not.toContainText("Permission saved.");
+      await expect(panel).not.toContainText(reason);
+      await expect(panel).not.toContainText(/internal-fixture-detail|timed out|Network connection failed|ECONN|TypeError|csrf/i);
+      expect(access.contact.reads).toEqual([subjectId]);
+      expect(access.contact.writes).toHaveLength(1);
+      expect(access.contact.writes[0]).toMatchObject({ csrf: csrfToken, body: {
+        expectedActorId: actorId, expectedRole: "TECH_ADMIN", expectedUpdatedAt: createdAt,
+        expectedRevision: null, effect: "DENY", reason,
+      } });
+      await page.screenshot({ path: info.outputPath(`contact-${failure}-uncertain.png`), animations: "disabled" });
+      held.resolve(); access.contact.hold = null;
+      const readback = page.waitForResponse(res => res.url().endsWith(`/admin/users/${subjectId}/seller-contact-permission`) && res.request().method() === "GET");
+      await panel.getByRole("button", { name: "Refresh permission" }).click();
+      expect((await readback).status()).toBe(200);
+      expect(await (await readback).headerValue("cache-control")).toBe("private, no-store");
+      await expect(panel).toContainText("Assigned rule: Deny");
+      await expect(panel).toContainText("Effective access: Denied");
+      await expect(panel.getByLabel("Assigned rule")).toHaveValue("DENY");
+      await expect(panel.getByRole("button", { name: "Review change" })).toBeDisabled();
+      await expect(panel).not.toContainText("Permission saved.");
+      expect(access.contact.reads).toEqual([subjectId, subjectId]);
+      expect(access.contact.writes).toHaveLength(1);
+      expect(access.contact).toMatchObject({ revision: 1, updatedAt: storedVersion, transactions: 1 });
+      expect(refreshes).toEqual([]);
+      await page.screenshot({ path: info.outputPath(`contact-${failure}-readback.png`), animations: "disabled" });
+    } finally { held.resolve(); access.contact.hold = null; }
+  });
+}
+
 for (const gate of ["readonly", "404", "extra", "wrong subject", "inactive", "self", "protected", "role", "permission"] as const) {
   test(`contact policy: ${gate} cannot write`, async ({ page }) => {
     access.contact.canWrite = gate !== "readonly";
@@ -463,6 +649,10 @@ test("contact policy: a session departure invalidates a prepared decision across
   await reviewContact(page);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
   await expect(sheet.getByRole("button", { name: "Confirm change" })).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByText(`Email: ${longEmail}`, { exact: true })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "Revoke access", exact: true })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Your session is no longer authorized." })).toHaveCount(0);
   await sheet.getByRole("button", { name: "Close panel" }).click();
   await page.getByRole("button", { name: "Second Reviewer" }).click();
   access.actorId = "another-actor";
@@ -480,12 +670,10 @@ test("contact policy: a cookie switch in a visible window fences the old actor b
   await context.addCookies([{name:"zogular_admin_session", value:"second-admin-fixture-token", url:appOrigin, httpOnly:true}]);
   expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
   await submit.click();
-  const reopen = page.getByRole("button", {name:/Reopen Access Control/});
-  await expect(reopen).toBeVisible();
-  await expect(contactPanel(page)).toHaveCount(0);
+  await expectDirectoryPurged(page);
   expect(access.contact.writes.map(write => write.body)).toEqual([expect.objectContaining({ expectedActorId: actorId })]);
   expect(access.contact.transactions).toBe(0);
-  await reopen.click();
+  await page.reload({ waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: targetName, exact: true }).click();
   await expect(contactPanel(page)).toContainText("Assigned rule: Use role default");
   expect(access.contact.writes).toHaveLength(1);
@@ -820,5 +1008,28 @@ for (const width of [320, 375, 390, 430, 768, 1024, 1280, 1440]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath(`access-confirmation-${width}.png`), animations: "disabled" });
     expect(access.mutations).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    const contactSubmit = await reviewContact(page);
+    await contactSubmit.scrollIntoViewIfNeeded();
+    const panel = contactPanel(page);
+    await expect(panel).toContainText(`Set the seller contact rule for ${targetName} to Deny?`);
+    await expect(panel).toContainText(`Reason: ${reason}`);
+    for (const control of [panel.getByRole("button", { name: "Back", exact: true }), contactSubmit]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+      const box = await control.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(width + 1);
+      expect(box!.y + box!.height).toBeLessThanOrEqual(height + 1);
+      expect(await control.evaluate(el => {
+        const bounds = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        return hit !== null && el.contains(hit);
+      })).toBe(true);
+    }
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`contact-confirmation-${width}.png`), animations: "disabled" });
+    expect(access.contact.writes).toEqual([]);
   });
 }
