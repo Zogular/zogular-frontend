@@ -70,9 +70,12 @@ function getProgressState(status: SellerOrderStatus, step: ProgressStatus) {
   return "pending";
 }
 
-function OrderProgress({ status }: { status: SellerOrderStatus }) {
+function OrderProgress({ status, paymentStatus }: { status: SellerOrderStatus; paymentStatus: SellerOrderDetail["paymentStatus"] }) {
   const terminal = ["cancelled", "refund", "unknown"].includes(status);
   const statusMeta = getSellerOrderStatusMeta(status);
+  const refundMessage = paymentStatus === "refunded"
+    ? "This seller order is no longer in fulfillment. Zogular reports the payment as refunded."
+    : "This seller order is no longer in fulfillment. Refund payment has not been confirmed.";
   return (
     <section className="rounded-2xl border border-zinc-200 bg-white p-4 shadow-sm" aria-label="Fulfillment progress" data-order-progress>
       <div className="grid grid-cols-5">
@@ -91,7 +94,7 @@ function OrderProgress({ status }: { status: SellerOrderStatus }) {
           );
         })}
       </div>
-      {terminal ? <p className={`mt-4 rounded-xl border px-3 py-2.5 text-xs font-bold ${statusMeta.background} ${statusMeta.color} ${statusMeta.border}`}>{status === "cancelled" ? "This seller order was cancelled and is no longer in fulfillment." : status === "refund" ? "This order is under refund handling. Contact seller support if you need to provide context." : "Fulfillment progress is unavailable for this order."}</p> : null}
+      {terminal ? <p className={`mt-4 rounded-xl border px-3 py-2.5 text-xs font-bold ${statusMeta.background} ${statusMeta.color} ${statusMeta.border}`}>{status === "cancelled" ? "This seller order was cancelled and is no longer in fulfillment." : status === "refund" ? refundMessage : "Fulfillment progress is unavailable for this order."}</p> : null}
     </section>
   );
 }
@@ -120,7 +123,7 @@ function SellerOrderDetailContent({ order, busy, onTransition, onCancel }: {
 
   return (
     <>
-      <OrderProgress status={order.status} />
+      <OrderProgress status={order.status} paymentStatus={order.paymentStatus} />
       {order.status === "processing" ? <FeaturePendingNotice compact title="Prepare for operations pickup" description="Keep your items ready for handoff. Shipping and delivery updates are handled by authorized Zogular operations." /> : null}
       <FeaturePendingNotice compact title="Seller total" description="The amount below covers only items assigned to your store. Payment and earnings appear only when confirmed by Zogular." />
 

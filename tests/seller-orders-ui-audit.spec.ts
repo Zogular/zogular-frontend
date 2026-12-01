@@ -103,6 +103,7 @@ const deliveryFixtures = {
     lines: [street, "Longacres, Lusaka"] },
 };
 type DeliveryCase = keyof typeof deliveryFixtures;
+type RefundPayment = "refunded" | "unavailable" | null;
 
 function collectionPayload(populated: boolean) {
   const total = populated ? populatedOrders.length : 0;
@@ -118,10 +119,11 @@ function collectionPayload(populated: boolean) {
   };
 }
 
-const test = base.extend<{ scenario: Scenario; deliveryCase: DeliveryCase | null; sellerReads: { origin: string; reads: Read[] } }>({
+const test = base.extend<{ scenario: Scenario; deliveryCase: DeliveryCase | null; refundPayment: RefundPayment; sellerReads: { origin: string; reads: Read[] } }>({
   scenario: ["populated", { option: true }],
   deliveryCase: [null, { option: true }],
-  sellerReads: async ({ context, scenario, deliveryCase }, provide, testInfo) => {
+  refundPayment: [null, { option: true }],
+  sellerReads: async ({ context, scenario, deliveryCase, refundPayment }, provide, testInfo) => {
     const baseUrl = new URL(process.env.TEST_BASE_URL ?? "");
     const origin = loopbackAuditOrigin(baseUrl.href);
     if (baseUrl.pathname !== "/" || baseUrl.search || baseUrl.hash) {
@@ -185,7 +187,10 @@ const test = base.extend<{ scenario: Scenario; deliveryCase: DeliveryCase | null
             : fulfill(collectionPayload(scenario === "populated"));
         }
         if (url.pathname === DETAIL_API && !url.search && scenario === "populated") {
-          const detail = deliveryCase ? { ...order, shipping: deliveryFixtures[deliveryCase].shipping } : order;
+          const detail = refundPayment ? { ...order, status: "REFUNDED", sellerStatus: "REFUNDED", allowedSellerTransitions: [],
+            paymentStatus: refundPayment === "refunded" ? "REFUNDED" : null,
+            items: order.items.map(item => ({ ...item, vendorStatus: "REFUNDED" })),
+          } : deliveryCase ? { ...order, shipping: deliveryFixtures[deliveryCase].shipping } : order;
           return fulfill({ status: "success", data: { order: detail } });
         }
       }
@@ -230,6 +235,34 @@ async function expectApprovedSeller(page: Page, width: number) {
     const settings = page.getByRole("link", { name: "Open seller settings" });
     await expect(settings.getByText("FS", { exact: true })).toBeVisible();
     if (width >= 1024) await expect(settings.getByText("Approved seller", { exact: true })).toBeVisible();
+  }
+}
+
+for (const viewport of viewports.filter(({ width }) => width === 320 || width === 1440)) {
+  for (const refundPayment of ["refunded", "unavailable"] as const) {
+    test.describe(`refund status truth: ${refundPayment} payment at ${viewport.width}px`, () => {
+      test.use({ viewport, refundPayment });
+      test("separates fulfillment from refund payment without enabling an action", async ({ page, sellerReads }, testInfo) => {
+        await page.goto(`${sellerReads.origin}${DETAIL}`);
+        await expect(page.getByRole("heading", { name: order.orderNumber, exact: true })).toBeVisible();
+        const progress = page.getByRole("region", { name: "Fulfillment progress", exact: true });
+        const message = refundPayment === "refunded"
+          ? "This seller order is no longer in fulfillment. Zogular reports the payment as refunded."
+          : "This seller order is no longer in fulfillment. Refund payment has not been confirmed.";
+        await expect(progress.locator("p")).toHaveText(message);
+        await expect(progress.getByText(/under refund handling/i)).toHaveCount(0);
+        await expect(page.getByRole("button", { name: /^(Accept order|Start preparing|Cancel)$/ })).toHaveCount(0);
+        const idleAction = page.getByRole("button", { name: "No seller action needed", exact: true });
+        if (viewport.width < 768) await expect(idleAction).toBeDisabled();
+        else await expect(idleAction).toHaveCount(0);
+        await auditPageLayout(page);
+        expect(await progress.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0);
+        await progress.scrollIntoViewIfNeeded();
+        await screenshot(page, testInfo, `seller-refund-${refundPayment}-${viewport.width}`);
+        await progress.screenshot({ path: testInfo.outputPath(`seller-refund-${refundPayment}-panel.png`) });
+        expect(sellerReads.reads).toContainEqual({ path: DETAIL_API, status: 200 });
+      });
+    });
   }
 }
 
