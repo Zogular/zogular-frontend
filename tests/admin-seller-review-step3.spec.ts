@@ -1,4 +1,5 @@
 import { expect, test, type BrowserContext, type Page, type Route } from "@playwright/test";
+import { reviewPayload } from "./helpers/seller-review-fixture";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http, { type Server } from "node:http";
@@ -96,6 +97,8 @@ test.beforeAll(async () => {
         ? path.join(repoRoot, "node_modules", "next", "dist", "bin", "next")
         : require.resolve("next/dist/bin/next"),
       "start",
+      "-H",
+      "127.0.0.1",
       "-p",
       String(BROWSER_PORT),
     ],
@@ -121,79 +124,6 @@ test.afterEach(() => {
   globalThis.fetch = originalFetch;
   resetApiClientSecurityStateForTests();
 });
-
-function reviewPayload() {
-  return {
-    status: "success",
-    data: {
-      application: {
-        id: "11111111-1111-4111-8111-111111111111",
-        userId: "22222222-2222-4222-8222-222222222222",
-        sellerType: "REGISTERED_BUSINESS",
-        status: "SUBMITTED",
-        ownerFullName: "Ada Seller",
-        storeName: "Ada Market",
-        legalBusinessName: "Ada Market Limited",
-        businessAddress: "Plot 10, Cairo Road",
-        district: "Lusaka",
-        businessPhone: "+260970000001",
-        businessEmail: "seller@example.test",
-        productCategories: ["Computing"],
-        nrcNumber: "123456/78/9",
-        pacraNumber: "PACRA-123",
-        tpin: "1000000000",
-        payoutMode: "MOBILE_MONEY",
-        momoProvider: "MTN",
-        momoPhone: "+260970000001",
-        momoAccountName: "Ada Seller",
-        bankName: null,
-        bankAccountNumber: null,
-        bankAccountName: null,
-        bankBranch: null,
-        submittedAt: "2026-08-29T08:30:00.000Z",
-        reviewedAt: null,
-        rejectionReason: null,
-        adminNotes: null,
-        needsInfoReason: null,
-        createdAt: "2026-08-29T08:00:00.000Z",
-        updatedAt: "2026-08-29T09:00:00.000Z",
-        account: {
-          id: "22222222-2222-4222-8222-222222222222",
-          firstName: "Ada",
-          lastName: "Seller",
-          email: "seller@example.test",
-          telephone: "+260970000001",
-          role: "SELLER",
-        },
-      },
-      review: {
-        capabilities: {
-          canManageStatus: true,
-          canViewSensitiveFields: true,
-          availableActions: ["APPROVE", "GRANT_PROVISIONAL", "REQUEST_INFO", "REJECT"],
-        },
-        evidence: {
-          emailVerified: true,
-          phoneVerified: true,
-          accountActive: true,
-          documents: { NRC_FRONT: true, NRC_BACK: true, SHOP_PHOTO: true, PACRA_DOCUMENT: true },
-          payoutDestinationAvailable: true,
-        },
-        history: [{
-          id: "33333333-3333-4333-8333-333333333333",
-          action: "INFORMATION_REQUESTED",
-          previousStatus: "SUBMITTED",
-          newStatus: "NEEDS_INFO",
-          timestamp: "2026-08-29T08:45:00.000Z",
-          actorId: "44444444-4444-4444-8444-444444444444",
-          actorDisplayName: "Review Admin",
-          actorRole: "SUPER_ADMIN",
-          reason: "Confirm the shop address.",
-        }],
-      },
-    },
-  };
-}
 
 test("strictly parses the approved detail, capabilities, evidence, and history envelope", () => {
   const parsed = parseSellerReviewResponse(reviewPayload());
@@ -516,6 +446,63 @@ async function installSellerReviewRoutes(
 
 test.describe("Admin Seller Review Browser Acceptance", () => {
   const detailId = "11111111-1111-4111-8111-111111111111";
+
+  test("mobile review actions stay reachable without horizontal scrolling", async ({ browser }, testInfo) => {
+    const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 320, height: 568 } });
+    const networkViolations = await installNetworkContainment(context);
+    const page = await context.newPage();
+    const mutations: string[] = [];
+    await installSellerReviewRoutes(page, { initialStatus: "SUBMITTED", onMutation: (type) => mutations.push(type) });
+    await context.addCookies([{ name: "zogular_admin_session", value: "fixture-token", url: BROWSER_ORIGIN, httpOnly: true }]);
+    await page.goto(`${BROWSER_ORIGIN}/admin/sellers/${detailId}`);
+
+    const actions = page.getByRole("region", { name: "Seller review actions" });
+    const approve = actions.getByRole("button", { name: "Approve seller" });
+    const more = actions.getByRole("button", { name: "More review actions" });
+    await expect(approve).toBeVisible();
+    await expect(more).toBeVisible();
+    expect(await actions.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    const choices = page.getByRole("dialog", { name: "More review actions" });
+    await more.focus();
+    await page.keyboard.press("Enter");
+    await expect(choices).toBeVisible();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(choices).toBeHidden();
+    await expect(actions.getByRole("button", { name: "Grant provisional access" })).toBeVisible();
+    await expect(page.locator('button[aria-label="More review actions"]')).toHaveAttribute("aria-expanded", "false");
+    await page.setViewportSize({ width: 320, height: 568 });
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+    await expect(choices).toBeHidden();
+
+    for (const [index, [label, title]] of [
+      ["Grant provisional access", "Grant provisional access"],
+      ["Request information", "Request more information"],
+      ["Reject application", "Reject application"],
+    ].entries()) {
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await expect(choices.getByRole("button")).toHaveCount(3);
+      await expect(choices.getByRole("button").first()).toBeFocused();
+      for (let tab = 0; tab < index; tab++) await page.keyboard.press("Tab");
+      const choice = choices.getByRole("button", { name: label, exact: true });
+      await expect(choice).toBeInViewport({ ratio: 1 });
+      await expect(choice).toBeFocused();
+      if (index === 0) await page.screenshot({ path: testInfo.outputPath("mobile-review-actions.png"), animations: "disabled" });
+      await page.keyboard.press("Enter");
+      const decision = page.getByRole("dialog", { name: title });
+      await expect(decision).toBeVisible();
+      await expect(choices).toBeHidden();
+      await expect.poll(() => decision.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(decision).toBeHidden();
+      await expect(more).toBeFocused();
+    }
+
+    expect(mutations).toEqual([]);
+    expect(networkViolations).toEqual([]);
+    await context.close();
+  });
 
   test("review detail renders truthful seller evidence, verification, and documents", async ({ browser }) => {
     const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 900 } });

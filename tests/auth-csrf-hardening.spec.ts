@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
-import { POST as proxyPost } from "../src/app/api/backend/[...path]/route";
+import { GET as proxyGet, PATCH as proxyPatch, POST as proxyPost, PUT as proxyPut } from "../src/app/api/backend/[...path]/route";
 import { login } from "../src/services/auth";
 import {
   apiClient,
@@ -14,6 +14,7 @@ type FetchCall = {
   method: string;
   headers: Headers;
   body?: BodyInit | null;
+  redirect?: RequestRedirect;
 };
 
 type Deferred<T> = {
@@ -55,7 +56,7 @@ function installFetchMock(handler: (url: URL, init: RequestInit) => Promise<Resp
       for (const [key, value] of new Headers(init.headers)) headers.set(key, value);
     }
     const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
-    calls.push({ url: url.toString(), method, headers, body: init?.body ?? null });
+    calls.push({ url: url.toString(), method, headers, body: init?.body ?? null, redirect: init?.redirect });
     return handler(url, init ?? {});
   }) as typeof fetch;
 
@@ -84,6 +85,56 @@ function authSuccess(email = "buyer@example.test") {
 
 test.beforeEach(() => {
   resetApiClientSecurityStateForTests();
+});
+
+for (const { method, segments, query, status, upstreamCache } of [
+  { method: "GET", segments: ["user", "me"], query: "", status: 200, upstreamCache: null },
+  { method: "GET", segments: ["user", "me"], query: "", status: 401, upstreamCache: "public, max-age=600" },
+  { method: "GET", segments: ["UsEr", "Me"], query: "?view=summary", status: 403, upstreamCache: "max-age=120" },
+  { method: "HEAD", segments: ["user", "me"], query: "", status: 200, upstreamCache: "public, max-age=600" },
+]) {
+  test(`identity proxy preserves ${method} ${status} while explicitly prohibiting caching`, async () => {
+    const payload = status === 200 ? authSuccess() : { status: "fail", message: "Authentication required" };
+    const cookies = ["fixture_marker=1; Path=/; HttpOnly", "fixture_aux=2; Path=/"];
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname.toLowerCase()).toBe("/api/v1/user/me");
+      expect(url.search).toBe(query);
+      expect(init.cache).toBe("no-store");
+      expect(new Headers(init.headers).get("cookie")).toBe("fixture_session=synthetic");
+      const headers = new Headers({ "Content-Type": "application/json" });
+      if (upstreamCache) headers.set("Cache-Control", upstreamCache);
+      for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+      return new Response(method === "HEAD" ? null : JSON.stringify(payload), { status, headers });
+    });
+
+    try {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}${query}`, {
+        method, headers: { Cookie: "fixture_session=synthetic" },
+      }), { params: Promise.resolve({ path: segments }) });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-type")).toBe("application/json");
+      expect(response.headers.getSetCookie()).toEqual(cookies);
+      expect(await response.text()).toBe(method === "HEAD" ? "" : JSON.stringify(payload));
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(fetchMock.calls).toHaveLength(1);
+    } finally {
+      fetchMock.restore();
+    }
+  });
+}
+
+test("identity response cache policy does not affect neighboring or unrelated GET routes", async () => {
+  const fetchMock = installFetchMock(() => jsonResponse({ status: "success" }));
+  try {
+    for (const segments of [["user", "me", "preferences"], ["categories"]]) {
+      const response = await proxyGet(new Request(`http://frontend.test/api/backend/${segments.join("/")}`), {
+        params: Promise.resolve({ path: segments }),
+      });
+      expect(response.headers.get("cache-control")).toBeNull();
+    }
+  } finally {
+    fetchMock.restore();
+  }
 });
 
 test("login explicitly obtains and sends CSRF before the backend login request", async () => {
@@ -245,6 +296,161 @@ test("proxy uses incoming CSRF pair without duplicate bootstrap and forwards the
     expect(fetchMock.calls.map((call) => `${call.method} ${new URL(call.url).pathname}`)).toEqual(["POST /api/v1/cart/items"]);
   } finally {
     fetchMock.restore();
+  }
+});
+
+const supportReplyPath = ["admin", "support", "tickets", "ticket-1", "messages"];
+const supportReplyAlias = ["AdMiN", "SuPpOrT", "TiCkEtS", "Ticket-Ab%2F9", "MeSsAgEs"];
+
+function supportProxyRequest(method: string, segments = supportReplyPath) {
+  const path = segments.map(encodeURIComponent).join("/");
+  return new Request(`http://frontend.test/api/backend/${path}`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: "_csrf=incoming-csrf",
+      "X-CSRF-Token": "incoming-csrf",
+    },
+    body: method === "GET" ? undefined : JSON.stringify({ message: "Synthetic support reply" }),
+  });
+}
+
+test("proxy Support reply rejects upstream redirects and preserves 201 and 409 responses", async () => {
+  for (const [status, payload] of [
+    [201, { status: "success", data: { message: { id: "reply-1" } } }],
+    [409, { status: "fail", message: "Ticket changed before the reply was recorded" }],
+  ] as const) {
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname).toBe("/api/v1/admin/support/tickets/ticket-1/messages");
+      expect(init.redirect).toBe("error");
+      expect(new Headers(init.headers).get("X-CSRF-Token")).toBe("incoming-csrf");
+      expect(JSON.parse(new TextDecoder().decode(init.body as ArrayBuffer))).toEqual({ message: "Synthetic support reply" });
+      return jsonResponse(payload, status);
+    });
+
+    try {
+      const response = await proxyPost(supportProxyRequest("POST"), { params: Promise.resolve({ path: supportReplyPath }) });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual(payload);
+      expect(fetchMock.calls.map(({ method }) => method)).toEqual(["POST"]);
+    } finally {
+      fetchMock.restore();
+    }
+  }
+});
+
+test("proxy Support reply returns a sanitized unknown outcome on upstream fetch rejection", async () => {
+  const fetchMock = installFetchMock(() => {
+    throw new TypeError("Synthetic private upstream diagnostic");
+  });
+  try {
+    for (const path of [supportReplyPath, supportReplyAlias]) {
+      const response = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+      expect(response.status).toBe(502);
+      expect(response.headers.get("Location")).toBeNull();
+      expect(await response.json()).toEqual({ status: "fail", message: "We could not confirm whether your reply was sent." });
+    }
+    expect(fetchMock.calls.map(({ url, method, redirect }) => ({ path: new URL(url).pathname, method, redirect }))).toEqual([
+      { path: "/api/v1/admin/support/tickets/ticket-1/messages", method: "POST", redirect: "error" },
+      { path: "/api/v1/AdMiN/SuPpOrT/TiCkEtS/Ticket-Ab%252F9/MeSsAgEs", method: "POST", redirect: "error" },
+    ]);
+  } finally {
+    fetchMock.restore();
+  }
+});
+
+test("proxy leaves redirect behavior unchanged outside the exact Support reply POST", async () => {
+  const scope = [
+    ["GET", supportReplyPath, proxyGet],
+    ["GET", supportReplyAlias, proxyGet],
+    ["PATCH", [...supportReplyPath.slice(0, -1), "status"], proxyPatch],
+    ["POST", ["vendor", ...supportReplyPath.slice(1)], proxyPost],
+    ["POST", ["AdMiN/SuPpOrT", ...supportReplyAlias.slice(2)], proxyPost],
+    ["POST", ["AdMiN", "%53uPpOrT", ...supportReplyAlias.slice(2)], proxyPost],
+    ["POST", ["AdMiN", "SuPpOrT", "tic\u212Aets", ...supportReplyAlias.slice(3)], proxyPost],
+    ["POST", [...supportReplyAlias, "extra"], proxyPost],
+  ] as const;
+  const fetchMock = installFetchMock((_url, init) => {
+    expect(init.redirect).toBeUndefined();
+    return jsonResponse({ status: "success" });
+  });
+
+  try {
+    for (const [method, segments, handler] of scope) {
+      const path = [...segments];
+      const response = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(response.status).toBe(200);
+    }
+    expect(fetchMock.calls.map(({ method }) => method)).toEqual(scope.map(([method]) => method));
+  } finally {
+    fetchMock.restore();
+  }
+});
+
+const vendorRevisionPath = ["vendor", "products", "product-fixture", "listing-revisions"];
+const adminRevisionPath = ["admin", ...vendorRevisionPath.slice(1)];
+
+test("proxy configures listing revision writes without redirects and preserves upstream status and CSRF", async () => {
+  const scope = [
+    ["POST", vendorRevisionPath, proxyPost, 201],
+    ["POST", [...vendorRevisionPath, "attempts"], proxyPost, 201],
+    ["PUT", [...vendorRevisionPath, "attempts", "attempt-fixture", "settlement"], proxyPut, 200],
+    ["POST", [...vendorRevisionPath, "remediate-category"], proxyPost, 200],
+    ["POST", [...vendorRevisionPath, "revision-fixture", "withdraw"], proxyPost, 200],
+    ["POST", [...adminRevisionPath, "revision-fixture", "decisions"], proxyPost, 409],
+  ] as const;
+  for (const [method, segments, handler, status] of scope) {
+    const path = [...segments];
+    const fetchMock = installFetchMock((url, init) => {
+      expect(url.pathname).toBe("/api/v1/" + path.join("/"));
+      expect(init.redirect).toBe("error");
+      expect(new Headers(init.headers).get("X-CSRF-Token")).toBe("incoming-csrf");
+      return jsonResponse({ status: "fixture" }, status);
+    });
+    try {
+      const result = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(result.status).toBe(status);
+      expect(await result.json()).toEqual({ status: "fixture" });
+      expect(fetchMock.calls.map(call => call.method)).toEqual([method]);
+    } finally {
+      fetchMock.restore();
+    }
+  }
+});
+
+test("proxy keeps a listing revision upstream failure uncertain and leaves unrelated behavior unchanged", async () => {
+  const failure = installFetchMock(() => { throw new TypeError("Fixture upstream diagnostic"); });
+  try {
+    const path = ["VeNdOr", "PrOdUcTs", "Product-Fixture", "LiStInG-ReViSiOnS", "AtTeMpTs"];
+    const result = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+    expect(result.status).toBe(502);
+    expect(await result.json()).toEqual({
+      status: "fail", message: "We could not confirm whether this listing revision action completed.",
+    });
+    expect(failure.calls.map(({ redirect }) => redirect)).toEqual(["error"]);
+  } finally {
+    failure.restore();
+  }
+  const success = installFetchMock((_url, init) => {
+    expect(init.redirect).toBeUndefined();
+    return jsonResponse({ status: "success" });
+  });
+  try {
+    const scope = [
+      ["GET", [...vendorRevisionPath, "attempts"], proxyGet],
+      ["GET", [...adminRevisionPath, "revision-fixture"], proxyGet],
+      ["POST", ["admin", "content", "homepage-banners"], proxyPost],
+      ["POST", [...vendorRevisionPath, "unknown"], proxyPost],
+      ["PUT", [...vendorRevisionPath, "attempts", "attempt-fixture"], proxyPut],
+    ] as const;
+    for (const [method, segments, handler] of scope) {
+      const path = [...segments];
+      const response = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(response.status).toBe(200);
+    }
+    expect(success.calls).toHaveLength(scope.length);
+  } finally {
+    success.restore();
   }
 });
 

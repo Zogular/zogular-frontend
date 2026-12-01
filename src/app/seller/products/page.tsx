@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { AlertCircle } from "lucide-react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -14,6 +14,7 @@ import { CollectionPagination } from "@/components/collection/collection-paginat
 import { useSellerApplication } from "@/components/seller/SellerApplicationContext";
 import { rememberListScroll, useListScrollRestoration } from "@/hooks/use-list-scroll-restoration";
 import { useCollectionQueryState } from "@/hooks/use-collection-query-state";
+import { getSellerSafeErrorMessage, isUncertainSellerProductChange } from "@/lib/seller-error";
 import {
   duplicateSellerProduct,
   fetchSellerCatalogProductPage,
@@ -94,6 +95,7 @@ export default function SellerProductsPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const { application } = useSellerApplication();
+  const duplicateHolds = useRef(new Map<string, { state: "pending" | "uncertain" }>());
   const {
     activeTab,
     categoryFilter,
@@ -141,13 +143,8 @@ export default function SellerProductsPage() {
   });
   const products = productsQuery.data?.products ?? [];
   const loading = canCreateDraftProduct && productsQuery.isPending;
-  const error = productsQuery.error instanceof Error
-    ? productsQuery.error.message
-    : productsQuery.error
-      ? "An unknown error occurred"
-      : null;
+  const error = productsQuery.isError ? getSellerSafeErrorMessage(productsQuery.error, "products-list") : null;
 
-  const getReturnTo = useCallback(() => `${pathname}${window.location.search}`, [pathname]);
   const refreshProducts = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: SELLER_PRODUCTS_QUERY_KEY });
   }, [queryClient]);
@@ -158,14 +155,35 @@ export default function SellerProductsPage() {
       toast.error("Your seller account is not eligible to change products yet.");
       return;
     }
+    const holdKey = JSON.stringify([application?.id, product.id]);
+    const prior = duplicateHolds.current.get(holdKey);
+    const attempt: { state: "pending" | "uncertain" } = prior ?? { state: "pending" };
+    const recovery = { label: "View Drafts", onClick: () => {
+      if (duplicateHolds.current.get(holdKey) !== attempt || attempt.state !== "uncertain") return;
+      void refreshProducts();
+      router.push("/seller/products?tab=draft");
+    } };
+    if (prior?.state === "pending") return;
+    if (prior) {
+      toast.info("Check Drafts for a copy before duplicating this listing again.", { action: recovery });
+      return;
+    }
+    duplicateHolds.current.set(holdKey, attempt);
     try {
       await duplicateSellerProduct(product.id);
+      duplicateHolds.current.delete(holdKey);
       await refreshProducts();
       toast.success(`${product.title} duplicated as draft.`);
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : "Failed to duplicate product.");
+      if (isUncertainSellerProductChange(requestError)) {
+        attempt.state = "uncertain";
+        toast.error("We could not confirm the copy. Check Drafts before duplicating again.", { action: recovery });
+      } else {
+        duplicateHolds.current.delete(holdKey);
+        toast.error(getSellerSafeErrorMessage(requestError, "product-change"));
+      }
     }
-  }, [actionFallbackHref, canCreateDraftProduct, refreshProducts, router]);
+  }, [actionFallbackHref, application?.id, canCreateDraftProduct, refreshProducts, router]);
 
   const editProduct = useCallback((product: SellerProductListing) => {
     if (!canCreateDraftProduct) {
@@ -177,13 +195,14 @@ export default function SellerProductsPage() {
       toast.warning("Withdraw review before editing this product.");
       return;
     }
-    router.push(`/seller/products/${product.id}/edit?returnTo=${encodeURIComponent(getReturnTo())}`);
-  }, [actionFallbackHref, canCreateDraftProduct, getReturnTo, router]);
+    rememberListScroll(currentUrl);
+    router.push(`/seller/products/${product.id}/edit?returnTo=${encodeURIComponent(currentUrl)}`);
+  }, [actionFallbackHref, canCreateDraftProduct, currentUrl, router]);
 
   const viewProduct = useCallback((product: SellerProductListing) => {
-    rememberListScroll(getReturnTo());
-    router.push(`/seller/products/${product.id}?returnTo=${encodeURIComponent(getReturnTo())}`);
-  }, [getReturnTo, router]);
+    rememberListScroll(currentUrl);
+    router.push(`/seller/products/${product.id}?returnTo=${encodeURIComponent(currentUrl)}`);
+  }, [currentUrl, router]);
 
   const submitProductForReview = useCallback(async (productId: string) => {
     if (!canSubmitProductForReview) {
@@ -210,7 +229,7 @@ export default function SellerProductsPage() {
         toast.error("This product changed. Reload the latest version and try again.");
         return;
       }
-      toast.error("Unable to submit this product for review. Try again.");
+      toast.error(getSellerSafeErrorMessage(requestError, "product-change"));
     }
   }, [canSubmitProductForReview, refreshProducts, router]);
 
@@ -226,7 +245,7 @@ export default function SellerProductsPage() {
       await refreshProducts();
       toast.success("Review withdrawn. Product moved back to drafts.");
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : "Failed to withdraw review.");
+      toast.error(getSellerSafeErrorMessage(requestError, "product-change"));
     }
   }, [actionFallbackHref, canCreateDraftProduct, refreshProducts, router]);
 
@@ -242,7 +261,7 @@ export default function SellerProductsPage() {
       await refreshProducts();
       toast.success("Listing paused and removed from buyer visibility.");
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : "Failed to pause listing.");
+      toast.error(getSellerSafeErrorMessage(requestError, "product-change"));
     }
   }, [actionFallbackHref, canCreateDraftProduct, refreshProducts, router]);
 
@@ -257,7 +276,7 @@ export default function SellerProductsPage() {
       await refreshProducts();
       toast.success("Product removed from this list.");
     } catch (requestError) {
-      toast.error(requestError instanceof Error ? requestError.message : "Failed to remove product.");
+      toast.error(getSellerSafeErrorMessage(requestError, "product-change"));
     }
   }, [actionFallbackHref, canCreateDraftProduct, refreshProducts, router]);
 
@@ -294,7 +313,7 @@ export default function SellerProductsPage() {
     "out-of-stock": facets?.stock.outOfStock ?? 0,
   }), [facets, summary.total]);
 
-  useListScrollRestoration(currentUrl, !loading);
+  useListScrollRestoration(currentUrl, productsQuery.isSuccess && !productsQuery.isPlaceholderData);
 
   if (!application || !canCreateDraftProduct) {
     return (
