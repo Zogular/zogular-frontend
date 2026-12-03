@@ -1,3 +1,5 @@
+import type { BackendOrderStatus } from "@/types/backend-order";
+
 export type FulfillmentOrderStatus = "processing" | "shipped" | "delivered";
 export type ClosedOrderStatus = "cancelled" | "refunded";
 export type OrderStatus = FulfillmentOrderStatus | ClosedOrderStatus;
@@ -46,6 +48,8 @@ export interface Invoice {
   orderNumber?: string;
   date: string;
   status: OrderStatus;
+  rawStatus: BackendOrderStatus;
+  canCancel: boolean;
   customer: {
     name: string;
     email: string;
