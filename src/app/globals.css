@@ -2,6 +2,14 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
+@media (width < 64rem) {
+  body:has([data-admin-toast-header]) .app-toaster[data-sonner-toaster][data-y-position="top"] {
+    --admin-toast-top: calc(var(--admin-header-bottom) + 12px);
+    /* Keep Sonner's upward entry and exit travel out of the header. */
+    clip-path: inset(-8px -100vw -100dvh);
+  }
+}
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

@@ -197,6 +197,49 @@ for (const width of [320, 375, 390, 430, 768, 1024, 1280, 1440] as const) {
   });
 }
 
+test.describe("admin sign-in toast", () => {
+  for (const width of [320, 390, 430, 660, 1440]) {
+    test(`preserves header access at ${width}px`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto(`${FRONTEND_ORIGIN}/admin/login`);
+      await page.getByLabel("Admin email").fill("rendered.admin@example.test");
+      await page.locator("#admin-password").fill("fixture-password");
+      await page.getByRole("button", { name: "Sign in to admin" }).click();
+      await expect(page).toHaveURL(/\/admin\/dashboard/);
+
+      const header = page.locator("header").filter({ has: page.getByTestId("admin-command-trigger") });
+      const toast = page.locator("[data-sonner-toast]").filter({ hasText: "Admin session established." });
+      const liveToast = toast.and(page.locator('[data-mounted="true"][data-removed="false"][data-visible="true"]'));
+      await expect(header).toBeVisible();
+      await expect(liveToast).toBeVisible();
+      await expect(liveToast.locator("xpath=ancestor::section[@aria-live='polite']")).toHaveCount(1);
+      if (width < 1024) {
+        await expect.poll(() => liveToast.evaluate(notice => {
+          const bar = document.querySelector('header:has([data-testid="admin-command-trigger"])');
+          if (!bar || Number(getComputedStyle(notice).opacity) <= 0 ||
+            notice.getBoundingClientRect().top < bar.getBoundingClientRect().bottom) return false;
+          return ["admin-menu-button", "admin-command-trigger"].every(id => {
+            const control = bar.querySelector(`[data-testid="${id}"]`);
+            if (!control) return false;
+            const rect = control.getBoundingClientRect();
+            return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          });
+        })).toBe(true);
+        await header.getByTestId("admin-menu-button").click();
+        await expect(page.getByRole("dialog")).toBeVisible();
+        expect(await liveToast.evaluate(notice => Number(getComputedStyle(notice).opacity))).toBeGreaterThan(0);
+        await page.screenshot({ path: testInfo.outputPath(`admin-toast-${width}.png`) });
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("dialog")).toBeHidden();
+      } else {
+        const position = page.locator("[data-sonner-toaster][data-y-position='top']").filter({ has: liveToast });
+        await expect(position).toHaveCSS("top", "24px");
+      }
+      await assertNoHorizontalOverflow(page);
+    });
+  }
+});
+
 for (const change of ["principal", "claims"] as const) {
   test(`client sign-out and sign-in isolates the ${change} change before fresh data arrives`, async ({ page }) => {
     await page.context().addCookies([{
