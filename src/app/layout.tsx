@@ -63,8 +63,13 @@ export default function RootLayout({
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
         <QueryProvider>
-          {/* THE TOASTER IS NOW GLOBAL */}
-          <Toaster position="top-center" richColors />
+          <Toaster
+            className="app-toaster"
+            position="top-center"
+            richColors
+            offset={{ top: "var(--admin-toast-top, 24px)" }}
+            mobileOffset={{ top: "var(--admin-toast-top, 16px)" }}
+          />
           <PwaRegistry />
           {children}
           <SpeedInsights />

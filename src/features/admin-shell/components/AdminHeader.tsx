@@ -1,5 +1,6 @@
 "use client";
 
+import { useLayoutEffect, useRef } from "react";
 import { Menu, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SheetTrigger } from "@/components/ui/sheet";
@@ -19,8 +20,33 @@ export function AdminHeader({
   mobileMenuOpen: boolean;
   onCommandOpen: () => void;
 }) {
+  const headerRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const style = document.body.style;
+    const update = () => style.setProperty("--admin-header-bottom", `${Math.ceil(header.getBoundingClientRect().bottom)}px`);
+    update();
+    let observer: ResizeObserver | undefined;
+    try {
+      if (typeof ResizeObserver === "function") {
+        observer = new ResizeObserver(update);
+        observer.observe(header, { box: "border-box" });
+      }
+    } catch {
+      observer?.disconnect();
+      observer = undefined;
+    }
+    window.addEventListener("resize", update, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+      style.removeProperty("--admin-header-bottom");
+    };
+  }, []);
+
   return (
-    <header className="flex min-h-16 shrink-0 items-center justify-between gap-2 border-b border-[color:rgba(184,135,70,0.32)] bg-[var(--admin-surface-cream)] px-3 pt-safe shadow-[inset_0_-1px_0_rgba(255,248,236,0.75)] sm:gap-3 sm:px-5 lg:px-6 xl:px-8">
+    <header ref={headerRef} data-admin-toast-header className="flex min-h-16 shrink-0 items-center justify-between gap-2 border-b border-[color:rgba(184,135,70,0.32)] bg-[var(--admin-surface-cream)] px-3 pt-safe shadow-[inset_0_-1px_0_rgba(255,248,236,0.75)] sm:gap-3 sm:px-5 lg:px-6 xl:px-8">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         <SheetTrigger asChild>
           <Button
