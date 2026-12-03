@@ -96,7 +96,7 @@ type BackendCsrfHeaders = {
   cookie: string;
 };
 
-async function getBackendCsrfHeaders(requestCookie: string | null, isAdmin: boolean): Promise<BackendCsrfHeaders | null> {
+async function getBackendCsrfHeaders(requestCookie: string | null, isAdmin: boolean, rejectRedirect = false): Promise<BackendCsrfHeaders | null> {
   const response = await fetch(`${getBaseUrl(isAdmin).replace(/\/$/, "")}${CSRF_ENDPOINT}`, {
     method: "GET",
     headers: {
@@ -104,6 +104,7 @@ async function getBackendCsrfHeaders(requestCookie: string | null, isAdmin: bool
       ...(requestCookie ? { Cookie: requestCookie } : {}),
     },
     cache: "no-store",
+    ...(rejectRedirect ? { redirect: "error" } : {}),
   });
   const payload = await parseBackendResponse(response);
 
@@ -156,6 +157,12 @@ function isOpaqueSegment(segment: string | undefined): boolean {
   return Boolean(segment && segment !== "." && segment !== ".." && !/[\\/]/.test(segment));
 }
 
+// Match Express's case-insensitive fixed segments without broadening adjacent admin routes.
+function isContactPolicyPath(path: string[]): boolean {
+  return path.length === 4 && /^admin$/i.test(path[0]) && /^users$/i.test(path[1])
+    && isOpaqueSegment(path[2]) && /^seller-contact-permission$/i.test(path[3]);
+}
+
 function isSupportReplyPost(method: string, path: string[]): boolean {
   if (method !== "POST" || path.length !== 5) return false;
   const [area, feature, resource, ticketId, action] = path;
@@ -193,8 +200,10 @@ async function handler(request: Request, context: RouteContext) {
 
   // Determine whether this is a public auth endpoint
   const routePath = path.join("/");
+  const contactPolicy = isContactPolicyPath(path);
+  const contactHeaders = contactPolicy ? { "Cache-Control": "private, no-store" } : undefined;
   const isPublicAuth = PUBLIC_AUTH_PATHS.has(routePath);
-  const isAdminBackendPath = routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
+  const isAdminBackendPath = contactPolicy || routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
 
   // Strip expired auth cookies for public routes to prevent
   // "jwt expired" errors on routes that don't need authentication.
@@ -219,13 +228,13 @@ async function handler(request: Request, context: RouteContext) {
     } else {
       let csrfHeaders: BackendCsrfHeaders | null = null;
       try {
-        csrfHeaders = await getBackendCsrfHeaders(requestCookie, isAdminBackendPath);
+        csrfHeaders = await getBackendCsrfHeaders(requestCookie, isAdminBackendPath, contactPolicy);
       } catch {
         csrfHeaders = null;
       }
 
       if (!csrfHeaders) {
-        return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });
+        return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503, headers: contactHeaders });
       }
 
       headers.set("X-CSRF-Token", csrfHeaders.token);
@@ -240,7 +249,7 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const rejectRedirect = contactPolicy || supportReply || listingRevisionWrite;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -252,6 +261,13 @@ async function handler(request: Request, context: RouteContext) {
     });
   } catch (error) {
     if (!rejectRedirect) throw error;
+    if (contactPolicy) {
+      const read = method === "GET" || method === "HEAD";
+      return NextResponse.json({ status: "fail", message: read
+        ? "We could not load this permission. Please try again."
+        : "We could not confirm whether this permission change completed." },
+      { status: read ? 503 : 502, headers: contactHeaders });
+    }
     return NextResponse.json(
       { status: "fail", message: supportReply
         ? "We could not confirm whether your reply was sent."
@@ -261,6 +277,7 @@ async function handler(request: Request, context: RouteContext) {
   }
 
   const responseHeaders = buildResponseHeaders(backendResponse);
+  if (contactPolicy) responseHeaders.set("Cache-Control", "private, no-store");
   // Upstream fetch caching does not govern storage of the browser-facing identity response.
   if ((method === "GET" || method === "HEAD") && path.length === 2
       && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me") {
