@@ -390,6 +390,86 @@ test("proxy leaves redirect behavior unchanged outside the exact Support reply P
 const vendorRevisionPath = ["vendor", "products", "product-fixture", "listing-revisions"];
 const adminRevisionPath = ["admin", ...vendorRevisionPath.slice(1)];
 
+test("only the seller contact submission refuses redirect replay at this endpoint", async () => {
+  const path = ["VeNdOr", "settings", "me", "business-contact-requests"];
+  const fetchMock = installFetchMock((_url, init) => {
+    if (init.method === "GET") {
+      expect(init.redirect).toBeUndefined();
+      return jsonResponse({ status: "success" });
+    }
+    expect(init.redirect).toBe("error");
+    throw new TypeError("private fixture diagnostic");
+  });
+  try {
+    const result = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+    expect(result.status).toBe(502);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(await result.json()).toEqual({
+      status: "fail", message: "We could not confirm whether your contact request was submitted.",
+    });
+    const read = await proxyGet(supportProxyRequest("GET", path), { params: Promise.resolve({ path }) });
+    expect(read.status).toBe(200);
+    expect(read.headers.get("cache-control")).toBe("private, no-store");
+    expect(fetchMock.calls.map(({ method }) => method)).toEqual(["POST", "GET"]);
+  } finally {
+    fetchMock.restore();
+  }
+});
+
+test("seller contact replies stay private on success, denial, conflict and local failure", async () => {
+  const path = ["vendor", "settings", "me", "business-contact-requests"];
+  const context = { params: Promise.resolve({ path }) };
+  for (const status of [201, 403, 409]) {
+    const upstream = installFetchMock(() => jsonResponse({ status: "fixture" }, status));
+    try {
+      const response = await proxyPost(supportProxyRequest("POST", path), context);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(upstream.calls).toHaveLength(1);
+    } finally {
+      upstream.restore();
+    }
+  }
+
+  const unavailable = installFetchMock(() => { throw new TypeError("private fixture diagnostic"); });
+  try {
+    const read = await proxyGet(supportProxyRequest("GET", path), context);
+    expect(read.status).toBe(502);
+    expect(read.headers.get("cache-control")).toBe("private, no-store");
+    expect(await read.json()).toEqual({ status: "fail", message: "Your contact requests could not be loaded." });
+    const unprepared = new Request("http://localhost/api/backend/" + path.join("/"), { method: "POST" });
+    const response = await proxyPost(unprepared, context);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(unavailable.calls.map(({ method }) => method)).toEqual(["GET", "GET"]);
+  } finally {
+    unavailable.restore();
+  }
+});
+
+test("seller contact detail is private without changing redirects on neighboring requests", async () => {
+  const detail = ["vendor", "settings", "me", "business-contact-requests", "fixture-request"];
+  const outside = [...detail, "other"];
+  const upstream = installFetchMock((url, init) => {
+    expect(init.redirect).toBeUndefined();
+    return jsonResponse({ status: "fixture" }, url.pathname.endsWith("/other") ? 200 : 404);
+  });
+  try {
+    for (const [path, method, handler, status, expectedCache] of [
+      [detail, "GET", proxyGet, 404, "private, no-store"],
+      [detail, "POST", proxyPost, 404, "private, no-store"],
+      [outside, "GET", proxyGet, 200, null],
+    ] as const) {
+      const response = await handler(supportProxyRequest(method, path), { params: Promise.resolve({ path }) });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe(expectedCache);
+    }
+    expect(upstream.calls.map(({ method }) => method)).toEqual(["GET", "POST", "GET"]);
+  } finally {
+    upstream.restore();
+  }
+});
+
 test("proxy configures listing revision writes without redirects and preserves upstream status and CSRF", async () => {
   const scope = [
     ["POST", vendorRevisionPath, proxyPost, 201],
