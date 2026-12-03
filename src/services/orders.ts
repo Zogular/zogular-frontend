@@ -1,9 +1,11 @@
 import { apiClient } from "@/services/api";
+import { z } from "zod";
 import type { AuthUser } from "@/types/auth";
 import type { Invoice, OrderPage, OrderPagination, OrderSummary, OrderStatus } from "@/types/order";
 import { type BackendOrder, type BackendOrderStatus, type BackendOrderItem, getBackendProductImage } from "@/types/backend-order";
 
 const ORDER_PAGE_LIMIT = 20;
+const orderItemIdSchema = z.uuid();
 const MAX_COMPLETE_ORDER_PAGES = 100;
 const ORDER_STATUS_BY_BACKEND = {
   PENDING: "processing",
@@ -225,6 +227,7 @@ export async function getInvoiceById(id: string, verifiedUser?: AuthUser, signal
   }
   const order = (data as { order?: unknown }).order;
   assertBackendOrder(order);
+  if (order.id !== id) throw new OrderContractError("Order response does not match the requested order.");
   
   // Try to parse shipping address if it's JSON
   let shippingAddressStr = "N/A";
@@ -277,14 +280,18 @@ export async function getInvoiceById(id: string, verifiedUser?: AuthUser, signal
     commitmentFeeAmount: isLegacyIncomplete ? undefined : order.deliveryFeeAmount,
     cashDueOnDelivery: isLegacyIncomplete ? undefined : order.cashDueOnDelivery,
     commitmentFeeStatus: isLegacyIncomplete ? undefined : order.commitmentFeeStatus,
-    items: order.items.map((item) => ({
-      productId: item.productId || "",
-      slug: (item.product?.slug as string) || "",
-      image: getBackendProductImage(item.product),
-      name: item.product?.title || item.product?.name || "Unknown Product",
-      qty: item.quantity || 1,
-      price: item.price || 0,
-    })),
+    items: order.items.map((item) => {
+      const lineId = orderItemIdSchema.safeParse(item.id);
+      return {
+        ...(lineId.success ? { orderItemId: lineId.data } : {}),
+        productId: item.productId || "",
+        slug: (item.product?.slug as string) || "",
+        image: getBackendProductImage(item.product),
+        name: item.product?.title || item.product?.name || "Unknown Product",
+        qty: item.quantity || 1,
+        price: item.price || 0,
+      };
+    }),
     subtotal: isLegacyIncomplete ? (order.totalAmount ?? subtotal) : subtotal,
     shippingFee: isLegacyIncomplete ? null : (order.deliveryFeeAmount as number),
     discount: 0,

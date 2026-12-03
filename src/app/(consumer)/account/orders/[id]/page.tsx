@@ -10,9 +10,12 @@ import { AccountLoadErrorState } from "@/components/account/AccountLoadErrorStat
 import { BuyerOrderStatusBadge } from "@/components/account/BuyerOrderStatusBadge";
 import { BRAND } from "@/config/brand";
 import { getInvoiceById } from "@/services/orders";
+import { getAuthSessionSnapshot } from "@/services/auth-session";
+import type { AuthUser } from "@/types/auth";
 import type { FulfillmentOrderStatus, Invoice } from "@/types/order";
 import { SUPPORT_WHATSAPP_NUMBER, SUPPORT_CALL_NUMBER } from "@/config/support";
 import { useAuthSession } from "@/hooks/use-auth-session";
+import { BuyerOrderIssueDialog } from "@/features/buyer-orders/components/BuyerOrderIssueDialog";
 import { isClosedOrderStatus, orderHistoryHref, parseOrderFilter } from "@/features/buyer-orders/lib/order-return-state";
 
 const FULFILLMENT_STEPS = {
@@ -35,6 +38,9 @@ const FULFILLMENT_STEPS = {
 
 const FULFILLMENT_SEQUENCE: readonly FulfillmentOrderStatus[] = ["processing", "shipped", "delivered"];
 
+type ReceiptRead = { buyer: AuthUser; orderId: string; attempt: number } &
+  ({ invoice: Invoice; error?: never } | { invoice?: never; error: unknown });
+
 function formatCurrency(value: number) {
   return `K${value.toLocaleString()}`;
 }
@@ -50,44 +56,39 @@ export default function InvoicePage({
   const backToOrders = orderHistoryHref(parseOrderFilter(use(searchParams).status));
   const auth = useAuthSession();
 
-  const [invoice, setInvoice] = React.useState<Invoice | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<unknown>(null);
-
-  const loadInvoice = React.useCallback(async () => {
-    if (auth.status !== "authenticated") return;
-    try {
-      setLoading(true);
-      setError(null);
-      const data = await getInvoiceById(id, auth.user);
-      setInvoice(data);
-    } catch (loadError) {
-      setError(loadError);
-    } finally {
-      setLoading(false);
-    }
-  }, [auth, id]);
+  const buyer = auth.status === "authenticated" ? auth.user : null;
+  const [attempt, setAttempt] = React.useState(0);
+  const [read, setRead] = React.useState<ReceiptRead | null>(null);
+  const currentRead = read?.buyer === buyer && read?.orderId === id && read.attempt === attempt ? read : null;
+  const invoice = currentRead?.invoice;
 
   React.useEffect(() => {
-    loadInvoice();
-  }, [loadInvoice]);
+    if (!buyer) return;
+    const controller = new AbortController();
+    const snapshot = getAuthSessionSnapshot();
+    const isCurrent = () => !controller.signal.aborted && snapshot === getAuthSessionSnapshot();
+    const scope = { buyer, orderId: id, attempt };
+    void getInvoiceById(id, buyer, controller.signal).then(
+      invoice => { if (isCurrent()) setRead({ ...scope, invoice }); },
+      error => { if (isCurrent()) setRead({ ...scope, error }); },
+    );
+    return () => controller.abort();
+  }, [buyer, id, attempt]);
 
-  if (loading) {
+  if (!currentRead) {
     return <div className="py-16 text-center text-sm font-medium text-zinc-500">Loading invoice details...</div>;
   }
 
-  if (error) {
+  if (!invoice) {
     return (
       <AccountLoadErrorState
-        error={error}
+        error={currentRead.error}
         resource="order"
-        onRetry={loadInvoice}
+        onRetry={() => setAttempt(value => value + 1)}
         secondaryAction={{ href: backToOrders, label: "Back to Orders" }}
       />
     );
   }
-
-  if (!invoice) return null;
 
   const isClosed = isClosedOrderStatus(invoice.status);
   const whatsappLink = SUPPORT_WHATSAPP_NUMBER
@@ -262,6 +263,12 @@ export default function InvoicePage({
                   <Link href="/help" className="mt-1 inline-flex min-h-11 items-center text-sm font-semibold text-zinc-900 underline underline-offset-4">
                     Help &amp; Support
                   </Link>
+                  {process.env.NEXT_PUBLIC_ENABLE_BUYER_ORDER_ISSUE_INTAKE === "true" &&
+                    buyer?.role === "buyer" && (
+                      <div className="mt-2">
+                        <BuyerOrderIssueDialog key={`${buyer.id}:${id}`} orderId={id} items={invoice.items} />
+                      </div>
+                  )}
                 </div>
               </div>
             </div>
