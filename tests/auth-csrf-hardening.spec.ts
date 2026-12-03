@@ -390,6 +390,90 @@ test("proxy leaves redirect behavior unchanged outside the exact Support reply P
 const vendorRevisionPath = ["vendor", "products", "product-fixture", "listing-revisions"];
 const adminRevisionPath = ["admin", ...vendorRevisionPath.slice(1)];
 
+test("proxy sends admin contact decisions once and does not disclose transport errors", async () => {
+  const path = ["admin", "seller-business-contact-requests", "fixture-request", "decision"];
+  const fetchMock = installFetchMock((_url, init) => {
+    expect(init.redirect).toBe("error");
+    throw new TypeError("fixture internal diagnostic");
+  });
+  try {
+    const result = await proxyPost(supportProxyRequest("POST", path), { params: Promise.resolve({ path }) });
+    expect(result.status).toBe(502);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(await result.json()).toEqual({
+      status: "fail", message: "We could not confirm whether the contact review was saved.",
+    });
+    expect(fetchMock.calls.map(({ method }) => method)).toEqual(["POST"]);
+  } finally {
+    fetchMock.restore();
+  }
+});
+
+test("proxy makes contact review success, denial, conflict and CSRF failure non-cacheable", async () => {
+  const base = ["admin", "seller-business-contact-requests"];
+  const decision = [...base, "fixture-request", "decision"];
+  for (const [method, path, handler, status] of [
+    ["GET", [...base, "fixture-request"], proxyGet, 200],
+    ["GET", [...base, "capability"], proxyGet, 403],
+    ["POST", decision, proxyPost, 409],
+  ] as const) {
+    const fetchMock = installFetchMock(() => Response.json({ status: "fixture" }, {
+      status, headers: { "Cache-Control": "public, max-age=600" },
+    }));
+    try {
+      const segments = [...path];
+      const result = await handler(supportProxyRequest(method, segments), { params: Promise.resolve({ path: segments }) });
+      expect(result.status).toBe(status);
+      expect(result.headers.get("cache-control")).toBe("private, no-store");
+    } finally {
+      fetchMock.restore();
+    }
+  }
+  const refusal = installFetchMock(() => jsonResponse({ status: "fail" }, 503));
+  try {
+    const request = new Request("http://frontend.test/api/backend/" + decision.join("/"), { method: "POST", body: "{}" });
+    const result = await proxyPost(request, { params: Promise.resolve({ path: decision }) });
+    expect(result.status).toBe(503);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(refusal.calls.map(({ method }) => method)).toEqual(["GET"]);
+  } finally {
+    refusal.restore();
+  }
+});
+
+test("case-insensitive contact review uses admin backend and keeps buyer cookies out", async () => {
+  const keys = ["INTERNAL_BACKEND_URL", "ADMIN_API_URL", "NEXT_PUBLIC_API_URL"] as const;
+  const before = keys.map((key) => process.env[key]);
+  delete process.env.INTERNAL_BACKEND_URL;
+  process.env.ADMIN_API_URL = "http://admin-backend.example.test/api/v1";
+  process.env.NEXT_PUBLIC_API_URL = "http://buyer-backend.example.test/api/v1";
+  const fetchMock = installFetchMock((url, init) => {
+    expect(url.origin).toBe("http://admin-backend.example.test");
+    const headers = new Headers(init.headers);
+    expect(headers.get("cookie")).not.toContain("accessToken=");
+    expect(headers.get("cookie")).not.toContain("refreshToken=");
+    expect(headers.get("authorization")).toBe("Bearer synthetic-admin");
+    return jsonResponse({ status: "success" });
+  });
+  try {
+    const path = ["AdMiN", "SeLlEr-BuSiNeSs-CoNtAcT-ReQuEsTs", "capability"];
+    const local = new Request(`http://frontend.test/api/backend/${path.join("/")}`, {
+      headers: { cookie: "accessToken=fixture-buyer; refreshToken=fixture-refresh; zogular_admin_session=synthetic-admin" },
+    });
+    const result = await proxyGet(local, { params: Promise.resolve({ path }) });
+    expect(result.status).toBe(200);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(fetchMock.calls).toHaveLength(1);
+  } finally {
+    fetchMock.restore();
+    keys.forEach((key, index) => {
+      const value = before[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    });
+  }
+});
+
 test("proxy configures listing revision writes without redirects and preserves upstream status and CSRF", async () => {
   const scope = [
     ["POST", vendorRevisionPath, proxyPost, 201],

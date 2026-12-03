@@ -165,6 +165,17 @@ function isSupportReplyPost(method: string, path: string[]): boolean {
     isOpaqueSegment(ticketId);
 }
 
+function isSellerContactReviewPath(path: string[]): boolean {
+  const [area, resource] = path;
+  return /^admin$/i.test(area) && /^seller-business-contact-requests$/i.test(resource);
+}
+
+function isSellerContactDecisionPost(method: string, path: string[]): boolean {
+  const [, , requestId, action] = path;
+  return method === "POST" && path.length === 4 && isSellerContactReviewPath(path) &&
+    isOpaqueSegment(requestId) && /^decision$/i.test(action);
+}
+
 function isListingRevisionWrite(method: string, path: string[]): boolean {
   const [area, resource, productId, revisions, action, target, suffix] = path;
   if (!/^products$/i.test(resource) || !/^listing-revisions$/i.test(revisions) || !isOpaqueSegment(productId)) {
@@ -188,13 +199,15 @@ async function handler(request: Request, context: RouteContext) {
   const path = params.path ?? [];
   const requestUrl = new URL(request.url);
   const method = request.method.toUpperCase();
+  const contactReview = isSellerContactReviewPath(path);
+  const contactReviewHeaders = contactReview ? { "Cache-Control": "private, no-store" } : undefined;
   const headers = copyRequestHeaders(request);
   const rawCookie = request.headers.get("cookie");
 
   // Determine whether this is a public auth endpoint
   const routePath = path.join("/");
   const isPublicAuth = PUBLIC_AUTH_PATHS.has(routePath);
-  const isAdminBackendPath = routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
+  const isAdminBackendPath = contactReview || routePath.startsWith(ADMIN_BACKEND_PATH_PREFIX);
 
   // Strip expired auth cookies for public routes to prevent
   // "jwt expired" errors on routes that don't need authentication.
@@ -225,6 +238,9 @@ async function handler(request: Request, context: RouteContext) {
       }
 
       if (!csrfHeaders) {
+        if (contactReview) {
+          return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503, headers: contactReviewHeaders });
+        }
         return NextResponse.json(CSRF_PREPARE_ERROR_RESPONSE, { status: 503 });
       }
 
@@ -240,7 +256,8 @@ async function handler(request: Request, context: RouteContext) {
   const backendUrl = buildBackendUrl(path, requestUrl.search, isAdminBackendPath);
   const supportReply = isSupportReplyPost(method, path);
   const listingRevisionWrite = isListingRevisionWrite(method, path);
-  const rejectRedirect = supportReply || listingRevisionWrite;
+  const contactDecision = isSellerContactDecisionPost(method, path);
+  const rejectRedirect = supportReply || listingRevisionWrite || contactDecision;
   let backendResponse: Response;
   try {
     backendResponse = await fetch(backendUrl, {
@@ -251,6 +268,14 @@ async function handler(request: Request, context: RouteContext) {
       ...(rejectRedirect ? { redirect: "error" } : {}),
     });
   } catch (error) {
+    if (contactReview) {
+      return NextResponse.json(
+        { status: "fail", message: contactDecision
+          ? "We could not confirm whether the contact review was saved."
+          : "The contact request could not be loaded." },
+        { status: 502, headers: contactReviewHeaders },
+      );
+    }
     if (!rejectRedirect) throw error;
     return NextResponse.json(
       { status: "fail", message: supportReply
@@ -262,8 +287,9 @@ async function handler(request: Request, context: RouteContext) {
 
   const responseHeaders = buildResponseHeaders(backendResponse);
   // Upstream fetch caching does not govern storage of the browser-facing identity response.
-  if ((method === "GET" || method === "HEAD") && path.length === 2
-      && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me") {
+  const identityRead = (method === "GET" || method === "HEAD") && path.length === 2
+      && path[0]?.toLowerCase() === "user" && path[1]?.toLowerCase() === "me";
+  if (contactReview || identityRead) {
     responseHeaders.set("Cache-Control", "private, no-store");
   }
 

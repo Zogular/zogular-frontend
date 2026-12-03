@@ -9,9 +9,12 @@ import {
   adminIdentityHasPermission,
   type AdminIdentity,
 } from "@/services/admin/session";
+import { contactReviewRoute } from "@/features/admin-seller-contact-requests/contact-review-contract";
+
+export type AdminShellDestinationId = AdminCapabilityId | "seller_contact_review";
 
 export interface AdminShellDestination {
-  readonly id: AdminCapabilityId;
+  readonly id: AdminShellDestinationId;
   readonly label: string;
   readonly href: string;
   readonly groupId: AdminCapabilityGroupId;
@@ -31,6 +34,7 @@ export interface AdminShellRouteContext {
 
 export function buildAdminShellNavigation(
   identity: AdminIdentity,
+  canReviewSellerContacts = false,
 ): readonly AdminShellNavigationGroup[] {
   if (identity.sessionStatus !== "authenticated") return [];
 
@@ -43,7 +47,7 @@ export function buildAdminShellNavigation(
   });
 
   return ADMIN_CAPABILITY_GROUPS.map((group) => {
-    const destinations = eligibleCapabilities.flatMap((capability) => {
+    const destinations: AdminShellDestination[] = eligibleCapabilities.flatMap((capability) => {
       if (capability.groupId !== group.id || capability.currentRoute === null) return [];
       return [{
         id: capability.id,
@@ -52,6 +56,13 @@ export function buildAdminShellNavigation(
         groupId: capability.groupId,
       } satisfies AdminShellDestination];
     });
+    // This narrow capability deliberately does not extend the legacy identity vocabulary.
+    if (group.id === "marketplace" && canReviewSellerContacts) {
+      const sellerIndex = destinations.findIndex(({ id }) => id === "sellers");
+      destinations.splice(sellerIndex + 1, 0, {
+        id: "seller_contact_review", label: "Business Contact Requests", href: contactReviewRoute, groupId: group.id,
+      });
+    }
 
     return {
       id: group.id,
